@@ -1,6 +1,11 @@
-//! Persistent gallery index, users, albums and sharings (JSON-backed, PiGallery 2 DTO compatible).
+//! Persistent gallery index, users, albums and sharings (SQLite-backed, PiGallery 2 DTO compatible).
+//!
+//! Stores data in `Database.dbFolder/<Database.sqlite.DBFileName>` (default `db/sqlite.db`)
+//! using a standard SQLite 3 file written by `crate::sqlite` (zero third-party dependencies).
+//! Table/column names follow PiGallery 2's TypeORM entities (`media`, `directory`, `user`, ...).
 
 use crate::json::{self, Value};
+use crate::sqlite::{self, Cell, Table};
 use crate::crypto;
 use std::collections::BTreeMap;
 use std::fs;
@@ -202,21 +207,41 @@ pub struct Database {
     pub next_id: u64,
     pub indexed_at: i64,
     pub index_dir: PathBuf,
+    pub index_file: String,
 }
 
 impl Database {
     pub fn new(index_dir: &Path) -> Self {
+        Self::with_file(index_dir, "sqlite.db")
+    }
+
+    pub fn with_file(index_dir: &Path, file_name: &str) -> Self {
         let mut db = Database {
             next_id: 1,
             index_dir: index_dir.to_path_buf(),
+            index_file: file_name.to_string(),
             ..Default::default()
         };
         let _ = fs::create_dir_all(index_dir);
         let path = db.file_path();
         if path.exists() {
-            if let Ok(s) = fs::read_to_string(&path) {
+            if let Ok(Some(tables)) = sqlite::read_tables(&path) {
+                db.from_sqlite_tables(&tables);
+                return db;
+            }
+            eprintln!("[db] {} is not a readable SQLite database; rebuilding", path.display());
+        }
+        // Migrate legacy index.json if present.
+        let legacy = db.index_dir.join("index.json");
+        if legacy.exists() {
+            if let Ok(s) = fs::read_to_string(&legacy) {
                 if let Ok(v) = json::parse(&s) {
                     db.from_json(&v);
+                    if let Err(e) = db.save() {
+                        eprintln!("[db] sqlite migration failed: {}", e);
+                    } else {
+                        println!("[db] migrated index.json -> {}", path.display());
+                    }
                 }
             }
         }
@@ -224,7 +249,7 @@ impl Database {
     }
 
     pub fn file_path(&self) -> PathBuf {
-        self.index_dir.join("index.json")
+        self.index_dir.join(&self.index_file)
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -234,9 +259,7 @@ impl Database {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let tmp = self.index_dir.join("index.json.tmp");
-        fs::write(&tmp, json::stringify(&self.to_json()))?;
-        fs::rename(&tmp, self.file_path())
+        sqlite::write_tables(&self.to_sqlite_tables(), &self.file_path())
     }
 
     pub fn media_by_id(&self, id: u64) -> Option<&MediaEntry> {
@@ -458,6 +481,252 @@ impl Database {
         }
     }
 
+    /// Serialize the whole database into PiGallery 2 style SQLite tables.
+    pub fn to_sqlite_tables(&self) -> Vec<sqlite::Table> {
+        let dir_ids = self.dir_map();
+        let mut media = Table::new("media", &[
+            "id", "name", "directory", "type", "metadataCaption", "metadataTitle",
+            "metadataSizeWidth", "metadataSizeHeight", "metadataCreationDate",
+            "metadataCreationDateOffset", "metadataFileSize", "metadataKeywords",
+            "metadataRating", "metadataCameraDataMake", "metadataCameraDataModel",
+            "metadataCameraDataLens", "metadataCameraDataISO", "metadataCameraDataFStop",
+            "metadataCameraDataExposure", "metadataCameraDataFocalLength",
+            "metadataPositionDataGPSDataLatitude", "metadataPositionDataGPSDataLongitude",
+            "metadataDuration", "metadataBitRate", "mtime",
+        ]);
+        for m in &self.media {
+            let (lat, lon) = m.gps.unwrap_or((0.0, 0.0));
+            media.push(vec![
+                Cell::Int(m.id as i64),
+                c_str(&m.name),
+                Cell::Int(*dir_ids.get(&m.directory).unwrap_or(&0) as i64),
+                c_str(if m.is_video { "VideoEntity" } else { "PhotoEntity" }),
+                c_opt(&m.caption),
+                c_opt(&m.title),
+                Cell::Int(m.width as i64),
+                Cell::Int(m.height as i64),
+                Cell::Int(m.creation_date),
+                c_opt(&m.creation_date_offset),
+                Cell::Int(m.file_size as i64),
+                c_str(&json::stringify(&Value::Arr(m.keywords.iter().map(|k| Value::Str(k.clone())).collect()))),
+                Cell::Int(m.rating as i64),
+                c_opt(&m.camera_make),
+                c_opt(&m.camera_model),
+                c_opt(&m.lens),
+                c_i64_opt(m.iso.map(|v| v as i64)),
+                c_f64_opt(m.f_stop),
+                c_f64_opt(m.exposure),
+                c_f64_opt(m.focal_length),
+                if m.gps.is_some() { Cell::Real(lat) } else { Cell::Null },
+                if m.gps.is_some() { Cell::Real(lon) } else { Cell::Null },
+                Cell::Real(m.duration),
+                c_i64_opt(m.bit_rate.map(|v| v as i64)),
+                Cell::Int(m.mtime),
+            ]);
+        }
+
+        let mut dirs = Table::new("directory", &[
+            "id", "name", "path", "lastModified", "mediaCount", "recursiveMediaCount",
+            "youngestMedia", "oldestMedia", "cover",
+        ]);
+        for d in &self.dirs {
+            dirs.push(vec![
+                Cell::Int(d.id as i64),
+                c_str(&d.name),
+                c_str(&d.path),
+                Cell::Int(d.last_modified),
+                Cell::Int(d.media_count as i64),
+                Cell::Int(d.recursive_media_count as i64),
+                c_i64_opt(d.youngest_media),
+                c_i64_opt(d.oldest_media),
+                c_i64_opt(d.cover.map(|v| v as i64)),
+            ]);
+        }
+
+        let mut users = Table::new("user", &["id", "name", "password", "role", "oidcSubject"]);
+        for u in &self.users {
+            users.push(vec![
+                Cell::Int(u.id as i64),
+                c_str(&u.name),
+                c_str(&u.password_hash),
+                Cell::Int(u.role),
+                c_opt(&u.oidc_subject),
+            ]);
+        }
+
+        let mut albums = Table::new("album", &["id", "name", "media", "cover", "created"]);
+        for a in &self.albums {
+            albums.push(vec![
+                Cell::Int(a.id as i64),
+                c_str(&a.name),
+                c_str(&json::stringify(&Value::Arr(a.media.iter().map(|v| Value::from(*v as i64)).collect()))),
+                c_i64_opt(a.cover.map(|v| v as i64)),
+                Cell::Int(a.created),
+            ]);
+        }
+
+        let mut sharings = Table::new("sharing", &[
+            "id", "sharingKey", "searchQuery", "password", "validUntil", "preventDownload", "created",
+        ]);
+        for s in &self.sharings {
+            sharings.push(vec![
+                Cell::Int(s.id as i64),
+                c_str(&s.key),
+                c_str(&json::stringify(&s.query)),
+                c_opt(&s.password_hash),
+                c_i64_opt(s.valid_until),
+                Cell::Int(if s.prevent_download { 1 } else { 0 }),
+                Cell::Int(s.created),
+            ]);
+        }
+
+        let mut metafiles = Table::new("file", &["id", "name", "directory", "date"]);
+        for f in &self.metafiles {
+            metafiles.push(vec![
+                Cell::Int(f.id as i64),
+                c_str(&f.name),
+                c_str(&f.directory),
+                Cell::Int(0),
+            ]);
+        }
+
+        let mut meta = Table::new("meta", &["key", "value"]);
+        meta.push(vec![c_str("nextId"), Cell::Int(self.next_id as i64)]);
+        meta.push(vec![c_str("indexedAt"), Cell::Int(self.indexed_at)]);
+        meta.push(vec![c_str("schemaVersion"), Cell::Int(1)]);
+
+        vec![media, dirs, users, albums, sharings, metafiles, meta]
+    }
+
+    /// Load the database from SQLite tables written by `to_sqlite_tables`.
+    pub fn from_sqlite_tables(&mut self, tables: &std::collections::BTreeMap<String, Table>) {
+        if let Some(t) = tables.get("meta") {
+            for row in &t.rows {
+                if row.len() < 2 { continue; }
+                match s_cell(&row[0]).as_str() {
+                    "nextId" => self.next_id = i_cell(&row[1]).max(0) as u64,
+                    "indexedAt" => self.indexed_at = i_cell(&row[1]),
+                    _ => {}
+                }
+            }
+        }
+        let dir_paths: std::collections::BTreeMap<i64, String> = tables.get("directory")
+            .map(|t| t.rows.iter().map(|r| {
+                let name = if r.len() > 1 { s_cell(&r[1]) } else { String::new() };
+                let path = if r.len() > 2 { s_cell(&r[2]) } else { String::new() };
+                let full = if path.is_empty() { name } else if name.is_empty() { path } else { format!("{}/{}", path, name) };
+                (i_cell(&r[0]), full)
+            }).collect()).unwrap_or_default();
+        if let Some(t) = tables.get("directory") {
+            for r in &t.rows {
+                self.dirs.push(DirEntry {
+                    id: i_cell(r.get(0).unwrap_or(&Cell::Null)).max(0) as u64,
+                    name: s_cell(r.get(1).unwrap_or(&Cell::Null)),
+                    path: s_cell(r.get(2).unwrap_or(&Cell::Null)),
+                    last_modified: i_cell(r.get(3).unwrap_or(&Cell::Null)),
+                    media_count: i_cell(r.get(4).unwrap_or(&Cell::Null)).max(0) as u64,
+                    recursive_media_count: i_cell(r.get(5).unwrap_or(&Cell::Null)).max(0) as u64,
+                    youngest_media: c_opt_i64(r.get(6).unwrap_or(&Cell::Null)),
+                    oldest_media: c_opt_i64(r.get(7).unwrap_or(&Cell::Null)),
+                    cover: c_opt_i64(r.get(8).unwrap_or(&Cell::Null)).map(|v| v.max(0) as u64),
+                });
+            }
+        }
+        if let Some(t) = tables.get("media") {
+            for r in &t.rows {
+                let g = |i: usize| r.get(i).unwrap_or(&Cell::Null);
+                let dir_id = i_cell(g(2));
+                let lat = c_opt_f64(g(20));
+                let lon = c_opt_f64(g(21));
+                self.media.push(MediaEntry {
+                    id: i_cell(g(0)).max(0) as u64,
+                    name: s_cell(g(1)),
+                    directory: dir_paths.get(&dir_id).cloned().unwrap_or_default(),
+                    is_video: s_cell(g(3)) == "VideoEntity",
+                    caption: c_opt_str(g(4)),
+                    title: c_opt_str(g(5)),
+                    width: i_cell(g(6)).max(0) as u32,
+                    height: i_cell(g(7)).max(0) as u32,
+                    creation_date: i_cell(g(8)),
+                    creation_date_offset: c_opt_str(g(9)),
+                    file_size: i_cell(g(10)).max(0) as u64,
+                    keywords: parse_keywords(&s_cell(g(11))),
+                    rating: i_cell(g(12)).max(0) as u32,
+                    camera_make: c_opt_str(g(13)),
+                    camera_model: c_opt_str(g(14)),
+                    lens: c_opt_str(g(15)),
+                    iso: c_opt_i64(g(16)).map(|v| v.max(0) as u32),
+                    f_stop: c_opt_f64(g(17)),
+                    exposure: c_opt_f64(g(18)),
+                    focal_length: c_opt_f64(g(19)),
+                    gps: match (lat, lon) { (Some(a), Some(b)) => Some((a, b)), _ => None },
+                    duration: match g(22) { Cell::Real(f) => *f, Cell::Int(i) => *i as f64, _ => 0.0 },
+                    bit_rate: c_opt_i64(g(23)).map(|v| v.max(0) as u64),
+                    mtime: i_cell(g(24)),
+                });
+            }
+        }
+        if let Some(t) = tables.get("user") {
+            for r in &t.rows {
+                let g = |i: usize| r.get(i).unwrap_or(&Cell::Null);
+                self.users.push(UserEntry {
+                    id: i_cell(g(0)).max(0) as u64,
+                    name: s_cell(g(1)),
+                    password_hash: s_cell(g(2)),
+                    role: i_cell(g(3)),
+                    oidc_subject: c_opt_str(g(4)),
+                });
+            }
+        }
+        if let Some(t) = tables.get("album") {
+            for r in &t.rows {
+                let g = |i: usize| r.get(i).unwrap_or(&Cell::Null);
+                self.albums.push(AlbumEntry {
+                    id: i_cell(g(0)).max(0) as u64,
+                    name: s_cell(g(1)),
+                    media: parse_id_array(&s_cell(g(2))),
+                    cover: c_opt_i64(g(3)).map(|v| v.max(0) as u64),
+                    created: i_cell(g(4)),
+                });
+            }
+        }
+        if let Some(t) = tables.get("sharing") {
+            for r in &t.rows {
+                let g = |i: usize| r.get(i).unwrap_or(&Cell::Null);
+                self.sharings.push(SharingEntry {
+                    id: i_cell(g(0)).max(0) as u64,
+                    key: s_cell(g(1)),
+                    query: json::parse(&s_cell(g(2))).unwrap_or_else(|_| Value::obj()),
+                    password_hash: c_opt_str(g(3)),
+                    valid_until: c_opt_i64(g(4)),
+                    prevent_download: i_cell(g(5)) != 0,
+                    created: i_cell(g(6)),
+                });
+            }
+        }
+        if let Some(t) = tables.get("file") {
+            for r in &t.rows {
+                let g = |i: usize| r.get(i).unwrap_or(&Cell::Null);
+                self.metafiles.push(MetaFileEntry {
+                    id: i_cell(g(0)).max(0) as u64,
+                    name: s_cell(g(1)),
+                    directory: s_cell(g(2)),
+                });
+            }
+        }
+        // Safety net: keep next_id above every loaded id.
+        let max_id = self.media.iter().map(|m| m.id)
+            .chain(self.dirs.iter().map(|d| d.id))
+            .chain(self.metafiles.iter().map(|f| f.id))
+            .chain(self.users.iter().map(|u| u.id))
+            .chain(self.albums.iter().map(|a| a.id))
+            .chain(self.sharings.iter().map(|s| s.id))
+            .max().unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+    }
+
     /// Ensure the default admin user exists (matching PiGallery 2's `admin`/`admin` default).
     pub fn ensure_default_user(&mut self) {
         if self.users.is_empty() {
@@ -509,6 +778,44 @@ impl Database {
 
 fn set_opt(o: &mut Value, k: &str, v: &Option<String>) {
     o.set(k, v.as_ref().map(|s| Value::Str(s.clone())).unwrap_or(Value::Null));
+}
+
+fn c_str(s: &str) -> Cell { Cell::Text(s.to_string()) }
+fn c_opt(s: &Option<String>) -> Cell {
+    s.as_ref().map(|v| Cell::Text(v.clone())).unwrap_or(Cell::Null)
+}
+fn c_i64_opt(v: Option<i64>) -> Cell { v.map(Cell::Int).unwrap_or(Cell::Null) }
+fn c_f64_opt(v: Option<f64>) -> Cell { v.map(Cell::Real).unwrap_or(Cell::Null) }
+fn s_cell(c: &Cell) -> String {
+    match c { Cell::Text(s) => s.clone(), Cell::Int(i) => i.to_string(), Cell::Real(f) => f.to_string(), Cell::Null => String::new() }
+}
+fn c_opt_str(c: &Cell) -> Option<String> {
+    match c { Cell::Text(s) if !s.is_empty() => Some(s.clone()), _ => None }
+}
+fn c_opt_i64(c: &Cell) -> Option<i64> {
+    match c { Cell::Int(i) => Some(*i), Cell::Real(f) => Some(*f as i64), _ => None }
+}
+fn c_opt_f64(c: &Cell) -> Option<f64> {
+    match c { Cell::Real(f) => Some(*f), Cell::Int(i) => Some(*i as f64), _ => None }
+}
+fn i_cell(c: &Cell) -> i64 {
+    match c { Cell::Int(i) => *i, Cell::Real(f) => *f as i64, Cell::Text(s) => s.parse().unwrap_or(0), Cell::Null => 0 }
+}
+fn parse_keywords(s: &str) -> Vec<String> {
+    if s.starts_with('[') {
+        if let Ok(Value::Arr(a)) = json::parse(s) {
+            return a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect();
+        }
+    }
+    s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
+}
+fn parse_id_array(s: &str) -> Vec<u64> {
+    if s.starts_with('[') {
+        if let Ok(Value::Arr(a)) = json::parse(s) {
+            return a.iter().filter_map(|v| v.as_u64()).collect();
+        }
+    }
+    Vec::new()
 }
 fn gs(o: &Value, k: &str) -> String {
     o.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
@@ -597,5 +904,90 @@ mod tests {
         assert_eq!(db2.media[0].title.as_deref(), Some("Sunset"));
         assert_eq!(db2.users.len(), 1);
         let _ = std::fs::remove_dir_all("target_test_db");
+    }
+
+    #[test]
+    fn sqlite_roundtrip() {
+        let dir = std::path::Path::new("target_test_sqlite_db");
+        let _ = std::fs::remove_dir_all(dir);
+        let mut db = Database::new(dir);
+        db.ensure_default_user();
+        let dir_id = db.alloc_id();
+        db.dirs.push(DirEntry {
+            id: dir_id, path: "2024".into(), name: "06".into(), last_modified: 1000,
+            media_count: 1, recursive_media_count: 1, youngest_media: Some(1718454645000),
+            oldest_media: Some(1718454645000), cover: Some(2),
+        });
+        let m = MediaEntry {
+            id: db.alloc_id(), name: "a.jpg".into(), directory: "2024/06".into(),
+            is_video: false, width: 800, height: 600, file_size: 12345,
+            creation_date: 1718454645000, creation_date_offset: Some("+08:00".into()),
+            title: Some("Sunset".into()), caption: Some("Beach".into()),
+            keywords: vec!["beach".into(), "summer".into()], rating: 4,
+            camera_make: Some("Canon".into()), camera_model: Some("EOS R6".into()), lens: Some("50mm".into()),
+            iso: Some(100), f_stop: Some(2.8), exposure: Some(0.01), focal_length: Some(35.0),
+            gps: Some((30.5, 104.0)), duration: 0.0, bit_rate: None, mtime: 1718454000,
+        };
+        let media_id = m.id;
+        db.media.push(m);
+        let album_id = db.alloc_id();
+        db.albums.push(AlbumEntry {
+            id: album_id, name: "Trip".into(), media: vec![media_id],
+            cover: Some(media_id), created: 1234,
+        });
+        let sharing_id = db.alloc_id();
+        db.sharings.push(SharingEntry {
+            id: sharing_id, key: "abc".into(), query: Value::obj(),
+            password_hash: None, valid_until: Some(9999), prevent_download: true, created: 1234,
+        });
+        let mf_id = db.alloc_id();
+        db.metafiles.push(MetaFileEntry { id: mf_id, name: "info.md".into(), directory: "2024/06".into() });
+        db.indexed_at = 4242;
+        db.save().unwrap();
+        assert!(db.file_path().exists());
+
+        let db2 = Database::new(dir);
+        assert_eq!(db2.media.len(), 1);
+        assert_eq!(db2.media[0].id, media_id);
+        assert_eq!(db2.media[0].directory, "2024/06");
+        assert_eq!(db2.media[0].title.as_deref(), Some("Sunset"));
+        assert_eq!(db2.media[0].keywords, vec!["beach", "summer"]);
+        assert_eq!(db2.media[0].gps, Some((30.5, 104.0)));
+        assert_eq!(db2.dirs.len(), 1);
+        assert_eq!(db2.users.len(), 1);
+        assert_eq!(db2.albums[0].media, vec![media_id]);
+        assert_eq!(db2.sharings[0].key, "abc");
+        assert!(db2.sharings[0].prevent_download);
+        assert_eq!(db2.metafiles.len(), 1);
+        assert_eq!(db2.indexed_at, 4242);
+        assert!(db2.next_id > db2.media[0].id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrate_legacy_json() {
+        let dir = std::path::Path::new("target_test_migrate_db");
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("index.json"), r#"{
+            "nextId": 5, "indexedAt": 1234,
+            "media": [{"id": 2, "name": "old.jpg", "directory": "2023", "width": 640, "height": 480,
+                       "creationDate": 1670000000000, "fileSize": 999, "keywords": ["legacy"], "rating": 3}],
+            "dirs": [{"id": 1, "path": "", "name": "2023", "lastModified": 1, "mediaCount": 1, "recursiveMediaCount": 1}],
+            "users": [{"id": 3, "name": "admin", "role": 4, "passwordHash": "hash"}]
+        }"#).unwrap();
+        let db = Database::new(dir);
+        assert!(db.file_path().exists());
+        assert_eq!(db.file_path().file_name().unwrap(), "sqlite.db");
+        assert_eq!(db.media.len(), 1);
+        assert_eq!(db.media[0].name, "old.jpg");
+        assert_eq!(db.media[0].directory, "2023");
+        assert_eq!(db.media[0].keywords, vec!["legacy"]);
+        assert_eq!(db.users.len(), 1);
+        assert_eq!(db.indexed_at, 1234);
+        let db2 = Database::new(dir);
+        assert_eq!(db2.media.len(), 1);
+        assert_eq!(db2.media[0].name, "old.jpg");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -20,7 +20,8 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         let cfg = Config::load();
-        let mut db = Database::new(&cfg.db_folder());
+        let mut db = Database::with_file(&cfg.db_folder(), &cfg.sqlite_db_filename());
+        println!("Database: {}", cfg.sqlite_db_path().display());
         if let Some(enforced) = cfg.get("Users.enforcedUsers").and_then(|v| v.as_arr()) {
             db.enforce_users(enforced);
         }

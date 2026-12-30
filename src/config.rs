@@ -187,6 +187,13 @@ impl Config {
     pub fn db_folder(&self) -> PathBuf {
         resolve_path(&self.str("Database.dbFolder", "db"))
     }
+    pub fn sqlite_db_filename(&self) -> String {
+        let name = self.str("Database.sqlite.DBFileName", "sqlite.db");
+        if name.is_empty() { "sqlite.db".to_string() } else { name }
+    }
+    pub fn sqlite_db_path(&self) -> PathBuf {
+        self.db_folder().join(self.sqlite_db_filename())
+    }
     pub fn thumbnail_sizes(&self) -> Vec<u64> {
         self.get("Media.Photo.thumbnailSizes")
             .and_then(|v| v.as_arr())
@@ -431,7 +438,8 @@ fn print_help() {
     println!("  --Server-host=<host>          Bind address (default: 0.0.0.0)");
     println!("  --Media-folder=<path>         Photos/videos folder (default: demo/images)");
     println!("  --Media-tempFolder=<path>     Thumbnail cache folder (default: demo/tmp)");
-    println!("  --Database-dbFolder=<path>    Index data folder (default: db)");
+    println!("  --Database-dbFolder=<path>    SQLite index folder (default: db)");
+    println!("  --Database-sqlite-DBFileName=<name> SQLite file name (default: sqlite.db)");
     println!("  --Users-suppressDefUserWarn=true");
     println!("  --run-diagnostics             Check configuration and exit");
     println!("  -h, --help                    Show this help");

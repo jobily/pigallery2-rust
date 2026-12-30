@@ -16,6 +16,7 @@ mod indexer;
 mod json;
 mod media;
 mod search;
+mod sqlite;
 
 use config::Config;
 use std::io::{self, BufWriter, Write};
