@@ -31,6 +31,8 @@ impl Session {
         o.set("id", Value::from(self.user_id as i64));
         o.set("name", Value::Str(self.name.clone()));
         o.set("role", Value::from(self.role as i64));
+        let pk = crate::crypto::hex(&crate::crypto::sha256(format!("{}:{}", self.user_id, self.name).as_bytes()));
+        o.set("projectionKey", Value::Str(pk[..32].to_string()));
         if let Some(k) = &self.sharing_key {
             o.set("usedSharingKey", Value::Str(k.clone()));
         }

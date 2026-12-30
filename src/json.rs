@@ -79,6 +79,11 @@ impl Value {
             }
         }
     }
+    pub fn del(&mut self, key: &str) {
+        if let Value::Obj(o) = self {
+            o.retain(|(k, _)| k != key);
+        }
+    }
     pub fn push(&mut self, val: Value) {
         if let Value::Arr(a) = self {
             a.push(val);

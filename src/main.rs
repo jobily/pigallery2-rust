@@ -10,11 +10,13 @@ mod config;
 mod crypto;
 mod db;
 mod frontend;
+mod frontend_assets;
 mod http;
 mod image;
 mod indexer;
 mod json;
 mod media;
+mod pack;
 mod search;
 mod sqlite;
 
@@ -113,17 +115,38 @@ fn dispatch(state: &Arc<api::AppState>, req: &http::Request) -> http::Response {
         return http::Response::json(200, &crate::json::Value::Str("ok".into()));
     }
     if rel == "index.html" || !rel.contains('.') {
-        return http::Response::html(200, crate::frontend::index_html(state));
+        let lang = language_of(req);
+        let user_json = {
+            let db = state.db.lock().unwrap();
+            let session = crate::auth::session_from_request(&state.cfg, &db, req)
+                .unwrap_or_else(|| crate::auth::anonymous_session(&state.cfg, &db));
+            if session.user_id == 0 {
+                "null".to_string()
+            } else {
+                crate::json::stringify(&session.to_dto())
+            }
+        };
+        let cfg_json = crate::json::stringify(&crate::config::client_config(&state.cfg.root));
+        let html = crate::frontend_assets::index_html(&lang, &user_json, &cfg_json);
+        let cookie = format!("pigallery2-lang={}; Path=/", lang);
+        return http::Response::html(200, html)
+            .with_header("Set-Cookie", &cookie)
+            .with_header("PI-GALLERY2-APP-VERSION", crate::config::APP_VERSION);
     }
-    if rel == "app.js" {
-        return http::Response::new(200, "application/javascript; charset=utf-8", crate::frontend::APP_JS.as_bytes().to_vec());
-    }
-    if rel == "app.css" {
-        return http::Response::new(200, "text/css; charset=utf-8", crate::frontend::APP_CSS.as_bytes().to_vec());
+    if let Some(bytes) = crate::frontend_assets::asset(rel) {
+        let mime = crate::frontend_assets::mime_for(rel);
+        return http::Response::new(200, mime, bytes)
+            .with_header("Cache-Control", "public, max-age=31536000, immutable");
     }
     if rel == "favicon.ico" {
         return http::Response::new(204, "image/x-icon", Vec::new());
     }
     let _ = io::ErrorKind::NotFound;
     http::Response::text(404, "Not found")
+}
+
+fn language_of(req: &http::Request) -> String {
+    let lang = req.cookie("pigallery2-lang").unwrap_or_else(|| "en".to_string());
+    let first = lang.split(',').next().unwrap_or("en").trim();
+    if first.starts_with("zh") { "zh".to_string() } else { "en".to_string() }
 }

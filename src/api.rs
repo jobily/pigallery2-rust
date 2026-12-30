@@ -6,6 +6,7 @@ use crate::db::{AlbumEntry, Database, DirEntry, MediaEntry, SharingEntry, UserEn
 use crate::http::{self, Request, Response};
 use crate::json::{self, Value};
 use crate::media;
+use crate::pack;
 use crate::search::{self, Query};
 use std::fs;
 use std::path::PathBuf;
@@ -74,12 +75,24 @@ fn need_role(cfg: &Config, session: &Session, min: i64) -> Option<Response> {
     None
 }
 
+fn root_name(cfg: &Config) -> String {
+    cfg.media_folder().file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "photos".to_string())
+}
+
+/// PiGallery 2 DirectoryPathDTO parent path: ends with '/', root is "./".
+fn parent_path_dto(rel: &str) -> String {
+    if rel.is_empty() { "./".to_string() } else { format!("{}/", rel) }
+}
+
 fn dir_dto(db: &Database, d: &DirEntry) -> Value {
     let mut o = Value::obj();
     o.set("id", Value::from(d.id as i64));
     o.set("name", Value::Str(d.name.clone()));
-    o.set("path", Value::Str(d.path.clone()));
+    o.set("path", Value::Str(parent_path_dto(&d.path)));
     o.set("lastModified", Value::from(d.last_modified as i64));
+    o.set("lastScanned", Value::from(db.indexed_at));
     let mut cache = Value::obj();
     cache.set("mediaCount", Value::from(d.media_count as i64));
     cache.set("recursiveMediaCount", Value::from(d.recursive_media_count as i64));
@@ -87,12 +100,15 @@ fn dir_dto(db: &Database, d: &DirEntry) -> Value {
     cache.set("oldestMedia", d.oldest_media.map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
     if let Some(cover_id) = d.cover {
         if let Some(m) = db.media_by_id(cover_id) {
-            let mut c = m.to_dto(d.id, &d.name, 0);
-            c.set("id", Value::from(cover_id as i64));
-            // Cover directory is only path+name
+            let mut c = Value::obj();
+            c.set("name", Value::Str(m.name.clone()));
+            let (cp, cn) = match m.directory.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", m.directory.as_str()),
+            };
             let mut cd = Value::obj();
-            cd.set("path", Value::Str(d.path.clone()));
-            cd.set("name", Value::Str(d.name.clone()));
+            cd.set("path", Value::Str(parent_path_dto(cp)));
+            cd.set("name", Value::Str(cn.to_string()));
             c.set("directory", cd);
             cache.set("cover", c);
         }
@@ -110,8 +126,9 @@ fn directory_content(cfg: &Config, db: &Database, path: &str) -> Value {
     let mut parent = Value::obj();
     parent.set("id", Value::from(dir_id as i64));
     parent.set("name", Value::Str(dir.as_ref().map(|d| d.name.clone()).unwrap_or_default()));
-    parent.set("path", Value::Str(dir.as_ref().map(|d| d.path.clone()).unwrap_or_default()));
+    parent.set("path", Value::Str(parent_path_dto(dir.as_ref().map(|d| d.path.as_str()).unwrap_or(""))));
     parent.set("lastModified", Value::from(last_modified as i64));
+    parent.set("lastScanned", Value::from(db.indexed_at));
 
     let mut dirs = Vec::new();
     for d in &db.dirs {
@@ -140,6 +157,8 @@ fn directory_content(cfg: &Config, db: &Database, path: &str) -> Value {
     let mut cache = Value::obj();
     cache.set("mediaCount", Value::from(media.len() as i64));
     cache.set("recursiveMediaCount", Value::from(dir.as_ref().map(|d| d.recursive_media_count).unwrap_or(media.len() as u64) as i64));
+    cache.set("youngestMedia", dir.as_ref().and_then(|d| d.youngest_media).map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
+    cache.set("oldestMedia", dir.as_ref().and_then(|d| d.oldest_media).map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
     parent.set("cache", cache);
     if !dirs.is_empty() { parent.set("directories", Value::Arr(dirs)); }
     if !media.is_empty() { parent.set("media", Value::Arr(media)); }
@@ -147,7 +166,7 @@ fn directory_content(cfg: &Config, db: &Database, path: &str) -> Value {
 
     let mut cw = Value::obj();
     cw.set("directory", parent);
-    cw
+    pack::Packer::new().pack(cw)
 }
 
 fn search_content(cfg: &Config, db: &Database, query: &Query, query_value: Value) -> Value {
@@ -180,7 +199,7 @@ fn search_content(cfg: &Config, db: &Database, query: &Query, query_value: Value
     sr.set("resultOverflow", Value::Bool(overflow));
     let mut cw = Value::obj();
     cw.set("searchResult", sr);
-    cw
+    pack::Packer::new().pack(cw)
 }
 
 fn query_summary(q: &Query) -> String {
@@ -209,6 +228,12 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
     // Public endpoints
     if method == "GET" && (rest == "ping" || rest == "heartbeat") {
         return ok(Value::Str("pong".into()));
+    }
+    if method == "GET" && rest == "notifications" {
+        return ok(Value::Arr(Vec::new()));
+    }
+    if method == "GET" && rest == "extensions/ui-config" {
+        return ok(Value::Arr(Vec::new()));
     }
     if method == "POST" && rest == "user/login" {
         return login(state, req);
@@ -239,11 +264,15 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
     }
 
     // Media content routes must be checked before generic directory listing
-    if method == "GET" && rest.starts_with("gallery/content/") {
-        return handle_content(cfg, &db, &session, req, &rest["gallery/content/".len()..]);
-    }
-    if method == "GET" && rest == "gallery/content" {
+    if method == "GET" && rest.trim_end_matches('/') == "gallery/content" {
         return ok(directory_content(cfg, &db, ""));
+    }
+    if method == "GET" && rest.starts_with("gallery/content/") {
+        let tail = rest["gallery/content/".len()..].trim_end_matches('/');
+        if tail.is_empty() {
+            return ok(directory_content(cfg, &db, ""));
+        }
+        return handle_content(cfg, &db, &session, req, tail);
     }
     if method == "GET" && rest.starts_with("gallery/random/") {
         let tail = &rest["gallery/random/".len()..];
@@ -301,6 +330,9 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
         if session.role >= ADMIN {
             c.set("Environment", server_env(cfg));
         }
+        if c.get("__state").is_none() {
+            c.set("__state", Value::obj());
+        }
         return ok(c);
     }
     if method == "PUT" && rest == "settings" {
@@ -320,20 +352,9 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
         return handle_sharing(state, &mut db, req, tail);
     }
 
-    // Person / faces
-    if method == "GET" && rest == "person" {
-        let mut persons = std::collections::BTreeSet::new();
-        for m in &db.media {
-            for k in &m.keywords { persons.insert(k.clone()); }
-        }
-        let arr: Vec<Value> = persons.into_iter().map(|name| {
-            let count = db.media.iter().filter(|m| m.keywords.iter().any(|k| k == &name)).count();
-            let mut o = Value::obj();
-            o.set("name", Value::Str(name));
-            o.set("count", Value::from(count as i64));
-            o
-        }).collect();
-        return ok(Value::Arr(arr));
+    // Person / faces (no face-region detection in the Rust indexer yet)
+    if method == "GET" && (rest == "person" || rest.starts_with("person/")) {
+        return ok(Value::Arr(Vec::new()));
     }
 
     // Admin endpoints
@@ -381,7 +402,9 @@ fn server_env(cfg: &Config) -> Value {
 fn login(state: &Arc<AppState>, req: &Request) -> Response {
     let db = state.db.lock().unwrap();
     let body = req.json_body().unwrap_or_else(Value::obj);
-    let cred = body.get("credential").unwrap_or(&body);
+    let cred = body.get("loginCredential")
+        .or_else(|| body.get("credential"))
+        .unwrap_or(&body);
     let login = cred.get("login").or_else(|| cred.get("username"))
         .and_then(|v| v.as_str()).unwrap_or("");
     let password = cred.get("password").and_then(|v| v.as_str()).unwrap_or("");
@@ -449,7 +472,26 @@ fn handle_content(cfg: &Config, db: &Database, session: &Session, req: &Request,
     };
     let m = match db.media_by_rel(media_rel) {
         Some(m) => m,
-        None => return fail(52, "Media not found"),
+        None => {
+            // Meta files (markdown, gpx, pg2conf) are stored separately from media.
+            let mf_rel = media_rel.to_string();
+            if let Some(mf) = db.metafiles.iter().find(|f| {
+                let full = if f.directory.is_empty() { f.name.clone() } else { format!("{}/{}", f.directory, f.name) };
+                full == mf_rel
+            }) {
+                let p = match http::safe_join(&cfg.media_folder(), &mf_rel) {
+                    Some(p) => p, None => return fail(51, "Invalid path"),
+                };
+                if suffix == Some("bestFit") && mf_rel.to_ascii_lowercase().ends_with(".gpx") {
+                    if let Ok(s) = fs::read_to_string(&p) {
+                        let out = media::compress_gpx(&s, cfg.num("MetaFile.GPXCompressing.minDistance", 5.0));
+                        return Response::bytes(200, "application/gpx+xml", out.into_bytes());
+                    }
+                }
+                return http::serve_file(req, &p, http::mime_for(&mf.name), "private, max-age=3600");
+            }
+            return fail(52, "Media not found");
+        }
     };
     // Check sharing restrictions
     if let Some(key) = &session.sharing_key {
@@ -533,6 +575,9 @@ fn handle_albums(cfg: &Config, db: &mut Database, session: &Session, req: &Reque
             return ok(Value::Null);
         }
     }
+    if method == "GET" && rest == "albums/saved-searches" {
+        return ok(Value::Arr(Vec::new()));
+    }
     if method == "PUT" && rest == "albums/saved-searches" {
         if let Some(resp) = need_role(cfg, session, USER) { return resp; }
         return ok(Value::Null);
@@ -558,7 +603,7 @@ fn handle_sharing(state: &Arc<AppState>, db: &mut Database, req: &Request, rest:
     if method == "GET" && (rest == "listAll" || rest.starts_with("list/")) {
         let sess = auth::session_from_request(cfg, db, req)
             .unwrap_or_else(|| auth::anonymous_session(cfg, db));
-        if let Some(resp) = need_role(cfg, &sess, ADMIN) { return resp; }
+        if let Some(resp) = need_role(cfg, &sess, USER) { return resp; }
         let arr: Vec<Value> = db.sharings.iter().map(|s| sharing_dto(s)).collect();
         return ok(Value::Arr(arr));
     }
@@ -644,9 +689,16 @@ fn handle_settings(_state: &Arc<AppState>, req: &Request) -> Response {
 fn handle_admin(cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> Response {
     match (req.method.as_str(), rest) {
         ("GET", "admin/statistic") => {
+            let photos = db.media.iter().filter(|m| !m.is_video).count() as i64;
+            let videos = db.media.iter().filter(|m| m.is_video).count() as i64;
             let mut o = Value::obj();
-            o.set("photoCount", Value::from(db.media.iter().filter(|m| !m.is_video).count() as i64));
-            o.set("videoCount", Value::from(db.media.iter().filter(|m| m.is_video).count() as i64));
+            o.set("directories", Value::from(db.dirs.len() as i64));
+            o.set("photos", Value::from(photos));
+            o.set("videos", Value::from(videos));
+            o.set("diskUsage", Value::from(db.media.iter().map(|m| m.file_size).sum::<u64>() as i64));
+            o.set("persons", Value::from(0i64));
+            o.set("photoCount", Value::from(photos));
+            o.set("videoCount", Value::from(videos));
             o.set("directoryCount", Value::from(db.dirs.len() as i64));
             o.set("userCount", Value::from(db.users.len() as i64));
             o.set("totalFileSize", Value::from(db.media.iter().map(|m| m.file_size).sum::<u64>() as i64));
@@ -655,11 +707,31 @@ fn handle_admin(cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> R
             ok(o)
         }
         ("GET", "admin/jobs/available") => {
-            let names = ["Indexing", "Photo Converting", "Video Converting", "Album Cover Filling", "Temp Folder Cleaning"];
-            ok(Value::Arr(names.iter().map(|n| Value::Str(n.to_string())).collect()))
+            let names = ["Indexing", "Gallery Reset", "Album Cover Filling", "Album Cover Reset",
+                "Video Converting", "Photo Converting", "GPX Compression", "Temp Folder Cleaning", "Backup"];
+            let arr: Vec<Value> = names.iter().map(|n| {
+                let mut o = Value::obj();
+                o.set("Name", Value::Str(n.to_string()));
+                o.set("ConfigTemplate", Value::Arr(Vec::new()));
+                o
+            }).collect();
+            ok(Value::Arr(arr))
         }
-        ("GET", "admin/messengers/available") => ok(Value::Arr(vec![Value::Str("stdout".into())])),
-        ("GET", "admin/release-notes") => ok(Value::Str("Rust rewrite of PiGallery 2".into())),
+        ("GET", "admin/jobs/scheduled/progress") => ok(Value::obj()),
+        ("GET", "admin/jobs/scheduled/") => ok(Value::Arr(Vec::new())),
+        ("GET", "admin/messengers/available") => ok(Value::Arr(vec![Value::Str("Stdout".into())])),
+        ("GET", "admin/release-notes") => {
+            let mut build = Value::obj();
+            build.set("appVersion", Value::Str(crate::config::APP_VERSION.to_string()));
+            build.set("buildTime", Value::Null);
+            build.set("buildCommitHash", Value::Null);
+            build.set("upTime", Value::Str(cfg.up_time.clone()));
+            build.set("isDocker", Value::Bool(false));
+            let mut o = Value::obj();
+            o.set("build", build);
+            o.set("notes", Value::Str(String::new()));
+            ok(o)
+        }
         ("POST", "admin/release-notes/seen") => ok(Value::Null),
         ("GET", "admin/duplicates") => ok(Value::Arr(Vec::new())),
         ("GET", "admin/extensions/list") => ok(Value::Arr(Vec::new())),
