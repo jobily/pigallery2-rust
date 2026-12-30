@@ -11,18 +11,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Move source files into src/ and .github/workflows/
+      - name: Move Rust sources into src/
         run: |
           set -euo pipefail
-          mkdir -p src .github/workflows
+          mkdir -p src
           for f in *.rs; do mv "$f" src/; done
-          mv build.yml .github/workflows/build.yml
           chmod +x build.sh
-          rm -f .github/workflows/bootstrap.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "chore: organize Rust source tree and enable build workflow"
+          git commit -m "chore: organize Rust source tree"
           git push
       - name: Trigger multi-target build
         env:
