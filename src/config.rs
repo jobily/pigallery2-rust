@@ -510,6 +510,16 @@ pub const DEFAULT_CONFIG_JSON: &str = r#"{
   "Users": {
     "authenticationRequired": true,
     "unAuthenticatedUserRole": 4,
+    "enforcedUsers": [],
+    "allowQuery": {
+      "type": 100,
+      "value": ""
+    },
+    "blockQuery": {
+      "type": 100,
+      "value": ""
+    },
+    "suppressDefUserWarn": false,
     "oidc": {
       "enabled": false,
       "displayName": ""
@@ -946,5 +956,14 @@ mod tests {
         assert_eq!(cli_key_to_path(&c, "Media-tempFolder"), vec!["Media", "tempFolder"]);
         assert_eq!(cli_key_to_path(&c, "Media-folder"), vec!["Media", "folder"]);
         assert_eq!(cli_key_to_path(&c, "Server-Log-level"), vec!["Server", "Log", "level"]);
+    }
+    #[test]
+    fn merge_keeps_enforced_users() {
+        let user = json::parse(r#"{"Users":{"enforcedUsers":[{"name":"admin","encryptedPassword":"$2b$09$abc","role":4}]}}"#).unwrap();
+        let merged = merge_known(&default_config(), &user);
+        let arr = json::get_path(&merged, &json::parse_path("Users.enforcedUsers"))
+            .unwrap().as_arr().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0].get("name").unwrap().as_str(), Some("admin"));
     }
 }
