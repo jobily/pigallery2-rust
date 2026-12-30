@@ -67,36 +67,42 @@ impl Query {
         }
     }
 
+    /// Parse an official PiGallery 2 SearchQueryDTO (both full field names
+    /// and URL-shortened keys emitted by SearchQueryUtils.urlify).
     pub fn from_json(v: &Value) -> Option<Self> {
-        let t = v.get("type")?.as_i64()?;
-        let neg = v.get("negate").and_then(|x| x.as_bool()).unwrap_or(false);
+        fn jget<'a>(v: &'a Value, long: &str, short: &str) -> Option<&'a Value> {
+            v.get(long).or_else(|| v.get(short))
+        }
+        let t = jget(v, "type", "t")?.as_i64()?;
+        let neg = jget(v, "negate", "n").and_then(|x| x.as_bool()).unwrap_or(false);
+        let list = || jget(v, "list", "l")?.as_arr();
+        let min = || jget(v, "min", "m").and_then(|x| x.as_i64());
+        let max = || jget(v, "max", "x").and_then(|x| x.as_i64());
+        let val = || jget(v, "value", "v")?.as_str().map(|s| s.to_string());
         let q = match t {
-            1 => Query::And(v.get("list")?.as_arr()?.iter().filter_map(Query::from_json).collect()),
-            2 => Query::Or(v.get("list")?.as_arr()?.iter().filter_map(Query::from_json).collect()),
+            1 => Query::And(list()?.iter().filter_map(Query::from_json).collect()),
+            2 => Query::Or(list()?.iter().filter_map(Query::from_json).collect()),
             3 => {
-                let list: Vec<Query> = v.get("list")?.as_arr()?.iter().filter_map(Query::from_json).collect();
-                let min = v.get("min").and_then(|x| x.as_i64()).unwrap_or(1);
-                Query::SomeOf(list, min as usize)
+                let items: Vec<Query> = list()?.iter().filter_map(Query::from_json).collect();
+                Query::SomeOf(items, min().unwrap_or(1) as usize)
             }
-            10 => Query::Date {
-                min: v.get("min").and_then(|x| x.as_i64()),
-                max: v.get("max").and_then(|x| x.as_i64()),
-            },
-            12 => Query::Rating {
-                min: v.get("min").and_then(|x| x.as_i64()),
-                max: v.get("max").and_then(|x| x.as_i64()),
-            },
+            10 => Query::Date { min: min(), max: max() },
+            12 => Query::Rating { min: min(), max: max() },
             33 => Query::MediaType { video: false },
             34 => Query::MediaType { video: true },
-            35 => Query::Orientation { landscape: v.get("landscape")?.as_bool()? },
-            100 => Query::Text { field: Field::AnyText, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            101 => Query::Text { field: Field::Caption, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            102 => Query::Text { field: Field::Directory, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            103 => Query::Text { field: Field::FileName, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            104 => Query::Text { field: Field::Keyword, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            105 => Query::Text { field: Field::Person, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            106 => Query::Text { field: Field::Position, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
-            107 => Query::Text { field: Field::Title, value: v.get("value")?.as_str()?.to_string(), match_type: mt(v) },
+            35 | 51 => Query::Orientation { landscape: jget(v, "landscape", "ls")?.as_bool()? },
+            52 => {
+                let mt = jget(v, "mediaType", "ty").and_then(|x| x.as_str()).unwrap_or("");
+                Query::MediaType { video: mt.eq_ignore_ascii_case("video") }
+            }
+            100 => Query::Text { field: Field::AnyText, value: val()?, match_type: mt(v) },
+            101 => Query::Text { field: Field::Caption, value: val()?, match_type: mt(v) },
+            102 => Query::Text { field: Field::Directory, value: val()?, match_type: mt(v) },
+            103 => Query::Text { field: Field::FileName, value: val()?, match_type: mt(v) },
+            104 => Query::Text { field: Field::Keyword, value: val()?, match_type: mt(v) },
+            105 => Query::Text { field: Field::Person, value: val()?, match_type: mt(v) },
+            106 => Query::Text { field: Field::Position, value: val()?, match_type: mt(v) },
+            107 => Query::Text { field: Field::Title, value: val()?, match_type: mt(v) },
             _ => return None,
         };
         Some(if neg { Query::Not(Box::new(q)) } else { q })
@@ -104,7 +110,7 @@ impl Query {
 }
 
 fn mt(v: &Value) -> MatchType {
-    match v.get("matchType").and_then(|x| x.as_i64()) {
+    match v.get("matchType").or_else(|| v.get("mt")).and_then(|x| x.as_i64()) {
         Some(1) => MatchType::Exact,
         Some(3) => MatchType::Glob,
         _ => MatchType::Like,
@@ -381,5 +387,24 @@ mod tests {
         assert!(q.matches(&m, &db));
         assert!(!parse_text("keyword:winter").matches(&m, &db));
         let _ = std::fs::remove_dir_all("target_test_search_db");
+    }
+    #[test]
+    fn urlified_dto_query() {
+        let v = crate::json::parse(r#"{"t":100,"v":"2026"}"#).unwrap();
+        let q = Query::from_json(&v).expect("short-key DTO parsed");
+        let m = MediaEntry {
+            id: 1, name: "IMG_20260101_125320.jpg".into(), directory: "2026/01".into(), is_video: false,
+            width: 100, height: 100, file_size: 1, creation_date: 0, creation_date_offset: None,
+            title: None, caption: None, keywords: vec![], rating: 0,
+            camera_make: None, camera_model: None, lens: None, iso: None, f_stop: None,
+            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+        };
+        let db = Database::new(std::path::Path::new("target_test_search_db2"));
+        assert!(q.matches(&m, &db));
+        let other = MediaEntry { name: "IMG_20240101.jpg".into(), directory: "2024/01".into(), ..m.clone() };
+        assert!(!q.matches(&other, &db));
+        let full = crate::json::parse(r#"{"type":104,"value":"summer","matchType":3}"#).unwrap();
+        assert!(Query::from_json(&full).is_some());
+        let _ = std::fs::remove_dir_all("target_test_search_db2");
     }
 }
