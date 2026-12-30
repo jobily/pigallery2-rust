@@ -580,6 +580,7 @@ pub const DEFAULT_CONFIG_JSON: &str = r#"{
     "LivePhoto": {
       "enabled": true
     },
+    "folder": "demo/images",
     "tempFolder": "demo/tmp"
   },
   "MetaFile": {
@@ -943,6 +944,7 @@ mod tests {
         let c = default_config();
         assert_eq!(cli_key_to_path(&c, "Server-port"), vec!["Server", "port"]);
         assert_eq!(cli_key_to_path(&c, "Media-tempFolder"), vec!["Media", "tempFolder"]);
+        assert_eq!(cli_key_to_path(&c, "Media-folder"), vec!["Media", "folder"]);
         assert_eq!(cli_key_to_path(&c, "Server-Log-level"), vec!["Server", "Log", "level"]);
     }
 }
