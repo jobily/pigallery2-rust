@@ -465,10 +465,12 @@ fn handle_users(_cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> 
 
 fn handle_content(cfg: &Config, db: &Database, session: &Session, req: &Request, rest: &str) -> Response {
     let rest = rest.trim_end_matches('/');
-    // Split optional trailing /icon or /<size> or /bestFit
+    // Split optional trailing /icon or /<size> or /bestFit.
+    // A path without a file extension is a directory listing (official route:
+    // GET /pgapi/gallery/content/{*directory}), not a media file.
     let (media_rel, suffix) = match split_media_suffix(rest) {
         Some(x) => x,
-        None => return fail(51, "Invalid media path"),
+        None => return ok(directory_content(cfg, db, rest)),
     };
     let m = match db.media_by_rel(media_rel) {
         Some(m) => m,
