@@ -223,6 +223,31 @@ pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
             if d.oldest_media.is_none() { d.oldest_media = *o; }
         }
     }
+    // Directories containing only subdirectories inherit the best cover from descendants.
+    let mut recursive_cover: BTreeMap<String, (u32, i64, u64)> = BTreeMap::new();
+    for (path, idxs) in &by_dir {
+        if let Some(&i) = idxs.iter().max_by_key(|&&i| {
+            (new_media[i].rating, new_media[i].creation_date, new_media[i].id)
+        }) {
+            let score = (new_media[i].rating, new_media[i].creation_date, new_media[i].id);
+            let mut cur = path.as_str();
+            loop {
+                let e = recursive_cover.entry(cur.to_string()).or_insert(score);
+                if *e < score { *e = score; }
+                match cur.rfind('/') {
+                    Some(pos) => cur = &cur[..pos],
+                    None => break,
+                }
+            }
+        }
+    }
+    for d in &mut dirs {
+        if d.cover.is_none() {
+            if let Some(&(_, _, id)) = recursive_cover.get(&d.full_path()) {
+                d.cover = Some(id);
+            }
+        }
+    }
 
     let count = new_media.len();
     db.media = new_media;

@@ -510,29 +510,21 @@ impl SqliteFile {
         }
 
         // Build interior levels until a single root remains.
+        // Each interior page holds at most `int_page_capacity()` cells plus one
+        // rightmost child pointer, so it can cover capacity + 1 child subtrees.
         let mut level = leaf_pages;
         loop {
             if level.len() == 1 {
                 return level[0].0;
             }
-            let chunk = int_page_capacity();
-            let chunks: Vec<&[(u32, i64)]> = level.chunks(chunk).collect();
-            let mut parent_nums = Vec::with_capacity(chunks.len());
-            for _ in 0..chunks.len() {
-                let pg = self.pages.len() as u32 + 1;
-                parent_nums.push(pg);
-                self.pages.push(vec![0u8; PAGE_SIZE]);
-            }
-            let mut next: Vec<(u32, i64)> = Vec::with_capacity(chunks.len());
-            for (i, part) in chunks.iter().enumerate() {
-                let (children, rightmost) = if i + 1 < chunks.len() {
-                    (*part, parent_nums[i + 1])
-                } else {
-                    (&part[..part.len() - 1], part.last().unwrap().0)
-                };
+            let chunk = int_page_capacity() + 1;
+            let mut next: Vec<(u32, i64)> = Vec::new();
+            for part in level.chunks(chunk) {
+                let children = &part[..part.len() - 1];
+                let rightmost = part.last().unwrap().0;
                 let page = build_interior(children, rightmost);
-                self.pages[parent_nums[i] as usize - 1] = page;
-                next.push((parent_nums[i], part.last().unwrap().1));
+                let pg_no = self.alloc_page(page);
+                next.push((pg_no, part.last().unwrap().1));
             }
             level = next;
         }
@@ -810,5 +802,23 @@ mod tests {
         assert_eq!(tables["blobs"].rows[0][1], Cell::Text("A".repeat(12000)));
         assert!(tables["media"].columns.contains(&"name".to_string()));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn large_btree_inner_pages() {
+        let mut t = Table::new("media", &["id", "name", "note"]);
+        for i in 1..=6000 {
+            t.push(vec![
+                Cell::Int(i),
+                Cell::Text(format!("IMG_{:05}.jpg", i)),
+                Cell::Text("y".repeat(180)),
+            ]);
+        }
+        let path = std::env::temp_dir().join("pg2_sqlite_large_test.db");
+        write_tables(&[t], &path).unwrap();
+        let tables = read_tables(&path).unwrap().unwrap();
+        assert_eq!(tables["media"].rows.len(), 6000);
+        assert_eq!(tables["media"].rows[0][0], Cell::Int(1));
+        assert_eq!(tables["media"].rows[5999][0], Cell::Int(6000));
     }
 }
