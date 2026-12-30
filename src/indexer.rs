@@ -278,17 +278,15 @@ fn build_media(
         bit_rate: None,
         mtime,
     };
-    // Read header for size + EXIF (up to 512 KB)
+    // Read header for size + EXIF (64 KB covers APP1/EXIF and SOF for typical photos)
     let mut head = Vec::new();
     if let Ok(mut f) = fs::File::open(path) {
         use std::io::Read;
         let mut buf = [0u8; 65536];
-        for _ in 0..8 {
-            match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => { head.extend_from_slice(&buf[..n]); if head.len() >= 512 * 1024 { break; } }
-                Err(_) => break,
-            }
+        match f.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+            Err(_) => {}
         }
     }
     let meta = image::read_meta(&head, name);
