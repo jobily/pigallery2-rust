@@ -121,7 +121,8 @@ pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
                 continue;
             }
             let path = entry.path();
-            let meta = match entry.metadata() {
+            // Follow symlinks so symlinked photo/video folders on NAS are indexed.
+            let meta = match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
