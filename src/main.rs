@@ -40,14 +40,14 @@ fn main() {
     // Index in the background so the HTTP port is available immediately,
     // even on a large NAS library that takes minutes to scan on first run.
     {
-        let mut db = state.db.lock().unwrap().clone();
+        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let idx_state = Arc::clone(&state);
         std::thread::spawn(move || {
             match indexer::index(&idx_state.cfg, &mut db) {
                 Ok(n) => println!("Indexed {} media items", n),
                 Err(e) => eprintln!("[index] {}", e),
             }
-            *idx_state.db.lock().unwrap() = db;
+            *idx_state.db.lock().unwrap_or_else(|e| e.into_inner()) = db;
         });
     }
 
@@ -73,7 +73,8 @@ fn main() {
                 let state = Arc::clone(&state);
                 std::thread::spawn(move || {
                     if let Some(req) = http::read_request(&mut stream) {
-                        let resp = dispatch(&state, &req);
+                        let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&state, &req)))
+                            .unwrap_or_else(|_| http::Response::text(500, "Internal server error"));
                         let mut out = BufWriter::new(&mut stream);
                         if let Err(e) = out.write_all(&resp.serialize()) {
                             eprintln!("[http] write error from {}: {}", req.peer, e);
@@ -123,7 +124,7 @@ fn dispatch(state: &Arc<api::AppState>, req: &http::Request) -> http::Response {
     if rel == "index.html" || !rel.contains('.') {
         let lang = language_of(req);
         let user_json = {
-            let db = state.db.lock().unwrap();
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
             let session = crate::auth::session_from_request(&state.cfg, &db, req)
                 .unwrap_or_else(|| crate::auth::anonymous_session(&state.cfg, &db));
             if session.user_id == 0 {

@@ -242,10 +242,7 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
         return ok(Value::Null).with_cookie(&auth::clear_cookie(&state.cfg));
     }
 
-    let mut db = match state.db.lock() {
-        Ok(g) => g,
-        Err(_) => return fail(500, "database lock poisoned"),
-    };
+    let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = &state.cfg;
     let session = auth::session_from_request(cfg, &db, req)
         .unwrap_or_else(|| auth::anonymous_session(cfg, &db));
@@ -400,7 +397,7 @@ fn server_env(cfg: &Config) -> Value {
 }
 
 fn login(state: &Arc<AppState>, req: &Request) -> Response {
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let body = req.json_body().unwrap_or_else(Value::obj);
     let cred = body.get("loginCredential")
         .or_else(|| body.get("credential"))

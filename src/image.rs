@@ -1267,12 +1267,16 @@ impl<'a> BitStream<'a> {
             self.cnt = 8;
         }
         self.cnt -= 1;
-        Some((self.buf >> self.cnt) & 1)
+        let b = self.buf & 1;
+        self.buf >>= 1;
+        Some(b)
     }
+    // DEFLATE packs all fields LSB-first; Huffman codes are accumulated
+    // MSB-first by decode_huff() from these LSB-first bit reads.
     fn read(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            v = (v << 1) | self.bit()?;
+        let mut v = 0u32;
+        for i in 0..n {
+            v |= self.bit()? << i;
         }
         Some(v)
     }
@@ -1291,35 +1295,40 @@ impl InflateHuff {
             if l as usize >= 16 { return None; }
             if l > 0 { counts[l as usize] += 1; }
         }
-        let mut next = [0u16; 16];
-        for bits in 1..15 {
-            next[bits + 1] = (next[bits] + counts[bits]) << 1;
-        }
-        let mut h = InflateHuff { mincode: [0; 16], maxcode: [-1; 16], valptr: [0; 16], syms: vec![0; lengths.len()] };
-        let mut off = [0u16; 16];
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l > 0 {
-                let code = next[l as usize] + off[l as usize];
-                h.syms[code as usize] = sym as u16;
-                off[l as usize] += 1;
-            }
-        }
+        // Canonical Huffman codes (DEFLATE / zlib): compute start code and
+        // symbol-table offset per bit length, then place symbols at
+        // valptr[len] + offset_in_len. Indexing by raw code would overflow
+        // syms for code-length alphabets (len=19, codes up to 2^7).
+        let mut mincode = [0i32; 16];
+        let mut maxcode = [-1i32; 16];
+        let mut valptr = [0i32; 16];
         let mut code = 0i32;
         let mut idx = 0i32;
         for bits in 1..=15 {
             code <<= 1;
             let cnt = counts[bits] as i32;
             if cnt > 0 {
-                h.mincode[bits] = code;
-                h.valptr[bits] = idx;
+                if code + cnt > (1 << bits) { return None; }
+                mincode[bits] = code;
+                valptr[bits] = idx;
                 idx += cnt;
                 code += cnt;
-                h.maxcode[bits] = code - 1;
+                maxcode[bits] = code - 1;
             } else {
-                h.maxcode[bits] = -1;
+                maxcode[bits] = -1;
             }
         }
-        Some(h)
+        let mut syms = vec![0u16; idx as usize];
+        let mut off = [0i32; 16];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let pos = valptr[l as usize] + off[l as usize];
+                if pos as usize >= syms.len() { return None; }
+                syms[pos as usize] = sym as u16;
+                off[l as usize] += 1;
+            }
+        }
+        Some(InflateHuff { mincode, maxcode, valptr, syms })
     }
 }
 
@@ -1381,6 +1390,7 @@ fn read_dynamic_tables(bits: &mut BitStream) -> Option<(InflateHuff, InflateHuff
 }
 
 fn decode_png_rgb(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 33 { return None; }
     let w = be_u32(data, 16)? as usize;
     let h = be_u32(data, 20)? as usize;
     let depth = data[24];
@@ -1523,5 +1533,24 @@ mod tests {
             let (tw, th) = image_size(&thumb).unwrap();
             assert!(tw <= 320 && th <= 320 && tw > 0 && th > 0);
         }
+    }
+    #[test]
+    fn inflate_dynamic_huffman_no_panic() {
+        // zlib stream with BTYPE=2 (dynamic Huffman), 80 bytes of data
+        let c: [u8; 75] = [
+            120, 156, 5, 193, 129, 18, 128, 16, 12, 0, 208, 59, 219, 72, 194,
+            101, 36, 67, 251, 255, 191, 236, 189, 234, 7, 160, 237, 16, 13, 77,
+            193, 76, 19, 92, 130, 1, 201, 28, 69, 188, 227, 96, 175, 110, 17,
+            162, 206, 186, 119, 231, 28, 50, 177, 182, 85, 208, 201, 217, 188,
+            138, 193, 218, 30, 221, 72, 247, 135, 192, 171, 188, 63, 174, 135, 4, 186,
+        ];
+        let d: [u8; 80] = [
+            20, 9, 25, 3, 4, 6, 23, 3, 13, 2, 5, 27, 26, 4, 15, 5, 27, 3, 7, 14,
+            3, 25, 3, 14, 2, 8, 18, 26, 9, 7, 19, 11, 6, 12, 23, 6, 4, 3, 13, 31,
+            27, 20, 29, 29, 23, 19, 15, 11, 15, 5, 19, 31, 21, 28, 18, 4, 7, 26,
+            10, 21, 9, 31, 26, 2, 4, 20, 21, 22, 31, 29, 4, 5, 17, 30, 4, 3, 19,
+            28, 18, 24,
+        ];
+        assert_eq!(inflate_zlib(&c), Some(d.to_vec()));
     }
 }
