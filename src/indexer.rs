@@ -59,8 +59,8 @@ pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
         return Err(format!("Media folder does not exist: {}", root.display()));
     }
 
-    let old_media_ids: BTreeMap<(String, String), (u64, i64, u64)> = db.media.iter()
-        .map(|m| ((m.directory.clone(), m.name.clone()), (m.id, m.mtime, m.file_size)))
+    let old_media: BTreeMap<(String, String), MediaEntry> = db.media.iter()
+        .map(|m| ((m.directory.clone(), m.name.clone()), m.clone()))
         .collect();
     let old_dir_ids: BTreeMap<String, u64> = db.dirs.iter()
         .map(|d| (d.full_path(), d.id))
@@ -139,16 +139,13 @@ pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
                     let is_video = is_video(&ext, cfg);
                     let file_size = meta.len();
                     let key = (rel_dir.clone(), name.clone());
-                    let cached = old_media_ids.get(&key).filter(|(_, omt, osz)| *omt == mtime && *osz == file_size);
-                    let entry = if let Some((id, _, _)) = cached {
-                        // Reuse metadata for unchanged file
-                        if let Some(old) = db.media.iter().find(|m| m.id == *id) {
-                            let mut m = old.clone();
-                            m.mtime = mtime;
-                            m
-                        } else {
-                            build_media(cfg, db, &path, &rel_dir, &name, is_video, file_size, mtime, None)
-                        }
+                    let entry = if let Some(old) = old_media.get(&key)
+                        .filter(|m| m.mtime == mtime && m.file_size == file_size)
+                    {
+                        // Reuse metadata for unchanged file (O(1) lookup instead of O(N) scan)
+                        let mut m = old.clone();
+                        m.mtime = mtime;
+                        m
                     } else {
                         build_media(cfg, db, &path, &rel_dir, &name, is_video, file_size, mtime, None)
                     };
@@ -199,15 +196,21 @@ pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
                 .map(|i| new_media[i].id);
         }
     }
-    // Propagate recursive counts bottom-up
+    // Propagate recursive counts bottom-up, adding only direct children
+    // (descendants are already included in their parent's recursive count).
     let mut recursive: BTreeMap<String, (u64, Option<i64>, Option<i64>)> = BTreeMap::new();
     for d in dirs.iter().rev() {
         let key = d.full_path();
+        let prefix = if key.is_empty() { String::new() } else { format!("{}/", key) };
         let mut count = d.media_count;
         let mut youngest = d.youngest_media;
         let mut oldest = d.oldest_media;
         for (child_path, (cc, cy, co)) in &recursive {
-            if child_path.starts_with(&format!("{}/", key)) || (key.is_empty() && !child_path.is_empty()) {
+            let is_direct = match child_path.strip_prefix(&prefix) {
+                Some(rest) => !rest.contains('/'),
+                None => false,
+            };
+            if is_direct {
                 count += cc;
                 youngest = max_opt(youngest, *cy);
                 oldest = min_opt(oldest, *co);
