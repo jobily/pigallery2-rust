@@ -37,12 +37,18 @@ fn main() {
     }
 
     let state = Arc::new(api::AppState::new());
+    // Index in the background so the HTTP port is available immediately,
+    // even on a large NAS library that takes minutes to scan on first run.
     {
-        let mut db = state.db.lock().unwrap();
-        match indexer::index(&state.cfg, &mut db) {
-            Ok(n) => println!("Indexed {} media items", n),
-            Err(e) => eprintln!("[index] {}", e),
-        }
+        let mut db = state.db.lock().unwrap().clone();
+        let idx_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            match indexer::index(&idx_state.cfg, &mut db) {
+                Ok(n) => println!("Indexed {} media items", n),
+                Err(e) => eprintln!("[index] {}", e),
+            }
+            *idx_state.db.lock().unwrap() = db;
+        });
     }
 
     let addr = format!("{}:{}", cfg.host(), cfg.port());
