@@ -117,6 +117,30 @@ fn mt(v: &Value) -> MatchType {
     }
 }
 
+/// Expand URL-shortened SearchQueryDTO keys back to their official field names
+/// (mirrors SearchQueryUtils.unshorten in the Angular frontend).
+pub fn unshorten_query(v: &Value) -> Value {
+    const KEYS: [(&str, &str); 16] = [
+        ("t", "type"), ("l", "list"), ("n", "negate"), ("mt", "matchType"),
+        ("v", "value"), ("m", "min"), ("x", "max"), ("ls", "landscape"),
+        ("ty", "mediaType"), ("d", "distance"), ("f", "from"), ("g", "GPSData"),
+        ("lat", "latitude"), ("lng", "longitude"), ("dl", "daysLength"), ("fq", "frequency"),
+    ];
+    match v {
+        Value::Obj(o) => {
+            let mut out = Value::obj();
+            for (k, val) in o {
+                let key = KEYS.iter().find(|(s, _)| *s == k).map(|(_, l)| *l).unwrap_or(k.as_str());
+                let nv = if key == "value" || key == "text" { val.clone() } else { unshorten_query(val) };
+                out.set(key, nv);
+            }
+            out
+        }
+        Value::Arr(a) => Value::Arr(a.iter().map(unshorten_query).collect()),
+        _ => v.clone(),
+    }
+}
+
 pub fn text_match(m: &MediaEntry, db: &Database, field: Field, value: &str, mt: MatchType) -> bool {
     if value.is_empty() { return true; }
     let v = value.to_ascii_lowercase();

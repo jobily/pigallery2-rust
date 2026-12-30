@@ -192,7 +192,7 @@ fn search_content(cfg: &Config, db: &Database, query: &Query, query_value: Value
         }
     }
     let mut sr = Value::obj();
-    sr.set("searchQuery", query_value);
+    sr.set("searchQuery", search::unshorten_query(&query_value));
     sr.set("directories", Value::Arr(dirs));
     sr.set("media", Value::Arr(media));
     sr.set("metaFile", Value::Arr(Vec::new()));
