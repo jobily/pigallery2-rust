@@ -43,15 +43,17 @@ fn main() {
     let state = Arc::new(api::AppState::new());
     // Index in the background so the HTTP port is available immediately,
     // even on a large NAS library that takes minutes to scan on first run.
+    // The db mutex is held for the whole scan: requests that need the DB
+    // block until indexing finishes instead of seeing a snapshot that would
+    // later be overwritten (which used to clobber concurrent changes).
     {
-        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let idx_state = Arc::clone(&state);
         std::thread::spawn(move || {
+            let mut db = idx_state.db.lock().unwrap_or_else(|e| e.into_inner());
             match indexer::index(&idx_state.cfg, &mut db) {
                 Ok(n) => println!("Indexed {} media items", n),
                 Err(e) => eprintln!("[index] {}", e),
             }
-            *idx_state.db.lock().unwrap_or_else(|e| e.into_inner()) = db;
         });
     }
 

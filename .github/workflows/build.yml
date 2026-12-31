@@ -38,19 +38,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Artifacts are grouped by CPU architecture:
+        # armv7   -> 玩客云 wanos (S805)
+        # aarch64 -> 比特米盒 HiNAS (S905X) 和 我家云 L1 Pro (RK3328) 共用同一个产物
+        # x64     -> Windows 10/11
         include:
           - box: wanos (玩客云 S805 / armv7l)
             os: ubuntu-latest
             target: armv7-unknown-linux-musleabihf
-            output: pigallery2_rust_wanos_armv7
-          - box: hinas (比特米盒 HiNAS S905X / aarch64)
+            output: pigallery2_rust_armv7
+          - box: hinas+wojiayun (比特米盒 HiNAS S905X / 我家云 L1 Pro RK3328 / aarch64)
             os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-            output: pigallery2_rust_hinas_aarch64
-          - box: wojiayun (我家云 L1 Pro RK3328 / aarch64)
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            output: pigallery2_rust_wojiayun_aarch64
+            output: pigallery2_rust_aarch64
           - box: windows (Windows 10/11 x64)
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -89,6 +89,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Read release version
+        run: |
+          # VERSION 文件内容形如 "1.1"；每次功能更新时递增（v1.1 -> v1.2 -> ...）。
+          echo "RELEASE_VERSION=$(tr -d ' \r\n' < VERSION)" >> "$GITHUB_ENV"
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -99,10 +104,9 @@ jobs:
           set -euxo pipefail
           ls -lh dist
           for f in dist/*; do file "$f"; test -s "$f"; done
-          test $(ls dist/* | wc -l) -eq 4
-          test -f dist/pigallery2_rust_wanos_armv7
-          test -f dist/pigallery2_rust_hinas_aarch64
-          test -f dist/pigallery2_rust_wojiayun_aarch64
+          test $(ls dist/* | wc -l) -eq 3
+          test -f dist/pigallery2_rust_armv7
+          test -f dist/pigallery2_rust_aarch64
           test -f dist/pigallery2_rust_windows_x64.exe
       - name: Publish GitHub Release
         env:
@@ -110,8 +114,8 @@ jobs:
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::7}"
-          TAG="v1.0-${SHORT_SHA}"
-          NOTES=$(printf 'PiGallery 2 (Rust 重写) 构建产物，commit %s：\n\n- pigallery2_rust_wanos_armv7：玩客云 wanos（S805 / armv7l），armv7-unknown-linux-musleabihf 静态二进制\n- pigallery2_rust_hinas_aarch64：比特米盒 HiNAS（S905X / aarch64），aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_wojiayun_aarch64：我家云 L1 Pro（RK3328 / aarch64），aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_windows_x64.exe：Windows 10/11 x64，x86_64-pc-windows-msvc\n\n零第三方依赖，单文件二进制，内建 Web 前端，兼容 PiGallery 2 的 /pgapi 接口与 config.json。\n默认端口 8080，可用 CLI 覆盖：--Server-port=8080 --Media-folder=/photos --Database-dbFolder=/opt/pigallery2/db --Frontend-folder=/opt/pigallery2/dist --Users-authenticationRequired=false。\n默认管理员账号 admin / admin（首次运行自动创建，请尽快修改）。\n' "$SHORT_SHA")
+          TAG="v${RELEASE_VERSION}"
+          NOTES=$(printf 'PiGallery 2 (Rust 重写) v%s 构建产物，commit %s：\n\n按 CPU 架构区分，共 3 个产物：\n- pigallery2_rust_armv7：玩客云 wanos（S805 / armv7l），armv7-unknown-linux-musleabihf 静态二进制\n- pigallery2_rust_aarch64：64 位 ARM 盒子通用，比特米盒 HiNAS（S905X）和我家云 L1 Pro（RK3328）共用，aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_windows_x64.exe：Windows 10/11 x64，x86_64-pc-windows-msvc\n\n零第三方依赖，单文件二进制，内建 Web 前端，兼容 PiGallery 2 的 /pgapi 接口与 config.json。\n默认端口 8080，可用 CLI 覆盖：--Server-port=8080 --Media-folder=/photos --Database-dbFolder=/opt/pigallery2/db --Frontend-folder=/opt/pigallery2/dist --Users-authenticationRequired=false。\n默认管理员账号 admin / admin（首次运行自动创建，请尽快修改）。\n' "$RELEASE_VERSION" "$SHORT_SHA")
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else

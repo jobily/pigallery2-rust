@@ -5,7 +5,7 @@ use crate::json::{self, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "4.0.1-edge-rust";
+pub const APP_VERSION: &str = "1.1.0";
 
 pub struct Config {
     pub root: Value,
