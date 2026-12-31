@@ -17,7 +17,11 @@ mod indexer;
 mod json;
 mod media;
 mod pack;
+mod preview;
 mod search;
+mod webp;
+mod vp8_dec;
+mod vp8_tables;
 mod sqlite;
 
 use config::Config;

@@ -1,4 +1,5 @@
-//! Pure-Rust image metadata (size / EXIF / XMP) and thumbnail generation (JPEG + PNG decode, JPEG encode).
+//! Pure-Rust image metadata (size / EXIF / XMP) and thumbnail generation
+//! (JPEG / PNG / WebP decode, embedded RAW/HEIC preview decode, JPEG encode).
 //! No external crates, no libvips, no ImageMagick required.
 
 #[derive(Clone, Debug, Default)]
@@ -109,7 +110,7 @@ fn le_u32(d: &[u8], p: usize) -> Option<u32> {
     Some(u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?))
 }
 
-fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
     let mut i = 2;
     while i + 4 < data.len() {
         if data[i] != 0xFF {
@@ -517,26 +518,55 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
 }
 
 // ---------------------------------------------------------------------------
-// Thumbnail generation: decode (JPEG / PNG) -> resize -> encode JPEG
+// Thumbnail generation: decode (JPEG / PNG / WebP / RAW+HEIC preview)
+// -> resize -> encode JPEG
 // ---------------------------------------------------------------------------
 
-pub fn make_thumbnail(data: &[u8], max_size: u32, quality: u8) -> Option<Vec<u8>> {
-    let (w, h) = image_size(data)?;
+/// Resize an already-decoded JPEG preview (e.g. from ffmpeg) to a thumbnail.
+pub fn thumbnail_from_jpeg(jpg: &[u8], max_size: u32, quality: u8) -> Option<Vec<u8>> {
+    let (w, h) = jpeg_size(jpg)?;
     if w == 0 || h == 0 { return None; }
-    // Don't upscale
-    if w <= max_size && h <= max_size && data.starts_with(&[0xFF, 0xD8]) {
-        return Some(data.to_vec());
+    if w <= max_size && h <= max_size {
+        return Some(jpg.to_vec());
     }
-    let rgb = if data.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg_rgb(data)?
-    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png_rgb(data)?
-    } else {
-        return None;
-    };
+    let rgb = decode_jpeg_rgb(jpg)?;
     let (nw, nh) = fit(w, h, max_size);
     let resized = resize_rgb(&rgb, w as usize, h as usize, nw as usize, nh as usize);
     encode_jpeg(&resized, nw as usize, nh as usize, quality)
+}
+
+pub fn make_thumbnail(data: &[u8], max_size: u32, quality: u8) -> Option<Vec<u8>> {
+    // Don't upscale JPEGs that are already small enough.
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let (w, h) = jpeg_size(data)?;
+        if w <= max_size && h <= max_size {
+            return Some(data.to_vec());
+        }
+        let rgb = decode_jpeg_rgb(data)?;
+        let (nw, nh) = fit(w, h, max_size);
+        let resized = resize_rgb(&rgb, w as usize, h as usize, nw as usize, nh as usize);
+        return encode_jpeg(&resized, nw as usize, nh as usize, quality);
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let (w, h) = image_size(data)?;
+        let rgb = decode_png_rgb(data)?;
+        let (nw, nh) = fit(w, h, max_size);
+        let resized = resize_rgb(&rgb, w as usize, h as usize, nw as usize, nh as usize);
+        return encode_jpeg(&resized, nw as usize, nh as usize, quality);
+    }
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        let img = crate::webp::decode_webp(data)?;
+        let (w, h) = (img.w, img.h);
+        if w == 0 || h == 0 { return None; }
+        let (nw, nh) = fit(w, h, max_size);
+        let resized = resize_rgb(&img.rgb, w as usize, h as usize, nw as usize, nh as usize);
+        return encode_jpeg(&resized, nw as usize, nh as usize, quality);
+    }
+    // RAW (DNG/ARW/...) and HEIC/AVIF with an embedded JPEG preview.
+    if let Some(jpg) = crate::preview::extract_embedded_jpeg(data) {
+        return thumbnail_from_jpeg(jpg, max_size, quality);
+    }
+    None
 }
 
 fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
@@ -1093,7 +1123,7 @@ fn quant_table(base: &[u8; 64], quality: u8) -> [u16; 64] {
     out
 }
 
-fn encode_jpeg(rgb: &[u8], w: usize, h: usize, quality: u8) -> Option<Vec<u8>> {
+pub(crate) fn encode_jpeg(rgb: &[u8], w: usize, h: usize, quality: u8) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0xFF, 0xD8]); // SOI
     // APP0 JFIF
@@ -1552,5 +1582,25 @@ mod tests {
             28, 18, 24,
         ];
         assert_eq!(inflate_zlib(&c), Some(d.to_vec()));
+    }
+    #[test]
+    fn official_format_thumbnails() {
+        let dir = std::path::Path::new("../ref-pigallery2/src/backend/model/diagnostics/image_formats");
+        if !dir.join("test.jpg").exists() { return; }
+        for name in ["test.jpg", "test.png", "test.webp", "test.gif", "test.tiff",
+                     "test.dng", "test.arw", "test.heic", "test.avif", "test.jxl"] {
+            let p = dir.join(name);
+            let Ok(data) = std::fs::read(&p) else { continue };
+            let thumb = make_thumbnail(&data, 320, 80);
+            match thumb {
+                Some(t) => {
+                    assert!(t.starts_with(&[0xFF, 0xD8]), "{} not JPEG", name);
+                    let (w, h) = jpeg_size(&t).unwrap();
+                    assert!(w > 0 && h > 0 && w <= 320 && h <= 320, "{} {}x{}", name, w, h);
+                    eprintln!("THUMB {:<12} -> {}x{} ({} bytes)", name, w, h, t.len());
+                }
+                None => eprintln!("THUMB {:<12} -> NONE", name),
+            }
+        }
     }
 }

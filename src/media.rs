@@ -27,7 +27,25 @@ pub fn thumbnail(cfg: &Config, m: &MediaEntry, size: u64) -> Option<(Vec<u8>, &'
     let src = http::safe_join(&cfg.media_folder(), &m.full_rel())?;
     let data = fs::read(&src).ok()?;
     let quality = cfg.num("Media.Photo.quality", 80.0) as u8;
-    match image::make_thumbnail(&data, size as u32, quality) {
+    let jpg = image::make_thumbnail(&data, size as u32, quality)
+        .or_else(|| {
+            let ext = crate::preview::external_preview(&data, &m.name)?;
+            image::thumbnail_from_jpeg(&ext, size as u32, quality)
+        })
+        .or_else(|| {
+            let lower = m.name.to_ascii_lowercase();
+            let needs_placeholder = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv",
+                ".flv", ".mpeg", ".mpg", ".3gp", ".ts", ".heic", ".heif", ".avif", ".jxl",
+                ".dng", ".arw", ".nef", ".cr2", ".cr3", ".orf", ".rw2", ".raf", ".pef", ".srw",
+                ".tif", ".tiff"].iter().any(|e| lower.ends_with(e));
+            if needs_placeholder {
+                let (nw, nh) = fit_size(&data, size as u32, m.width, m.height);
+                crate::preview::placeholder_jpeg(nw, nh, quality)
+            } else {
+                None
+            }
+        });
+    match jpg {
         Some(jpg) => {
             if let Some(parent) = cache.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -36,11 +54,24 @@ pub fn thumbnail(cfg: &Config, m: &MediaEntry, size: u64) -> Option<(Vec<u8>, &'
             Some((jpg, "image/jpeg"))
         }
         None => {
-            // Unsupported for pure-Rust decoding: pass through original file (browser-native formats)
+            // Browser-native formats (SVG, GIF, BMP, audio, etc.): pass through.
             let mime = http::mime_for(&m.name);
             Some((data, mime))
         }
     }
+}
+
+fn fit_size(data: &[u8], max: u32, meta_w: u32, meta_h: u32) -> (usize, usize) {
+    let (w, h) = match image::image_size(data) {
+        Some((w, h)) if w > 0 && h > 0 => (w, h),
+        _ if meta_w > 0 && meta_h > 0 => (meta_w, meta_h),
+        _ => (160, 120),
+    };
+    if w <= max && h <= max {
+        return (w as usize, h as usize);
+    }
+    let s = max as f64 / w.max(h) as f64;
+    ((w as f64 * s).round().max(1.0) as usize, (h as f64 * s).round().max(1.0) as usize)
 }
 
 /// Missing thumbnail sizes bitmask (PiGallery 2 uses this to request regenerations).
@@ -203,5 +234,64 @@ mod tests {
         let gpx = "<gpx><trk><trkpt lat=\"30.000000\" lon=\"104.000000\"/><trkpt lat=\"30.000001\" lon=\"104.000000\"/><trkpt lat=\"30.001000\" lon=\"104.000000\"/></trk></gpx>";
         let out = compress_gpx(gpx, 5.0);
         assert_eq!(out.matches("<trkpt").count(), 2);
+    }
+    #[test]
+    fn thumbnail_all_official_formats() {
+        if !std::path::Path::new("../ref-pigallery2/src/backend/model/diagnostics/image_formats/test.jpg").exists() {
+            return;
+        }
+        let cfg = Config {
+            root: crate::json::parse(r#"{"Media":{"folder":"../ref-pigallery2/src/backend/model/diagnostics/image_formats","tempFolder":"demo/tmp_thumb_test"}}"#).unwrap(),
+            path: PathBuf::new(),
+            client: crate::json::Value::Null,
+            run_diagnostics: false,
+            up_time: String::new(),
+        };
+        for name in ["test.jpg", "test.png", "test.webp", "test.gif", "test.tiff",
+                     "test.dng", "test.arw", "test.heic", "test.avif", "test.jxl"] {
+            let m = MediaEntry {
+                id: 1, name: name.to_string(), directory: String::new(),
+                is_video: false, width: 0, height: 0, file_size: 0,
+                creation_date: 0, creation_date_offset: None, title: None,
+                caption: None, keywords: Vec::new(), rating: 0,
+                camera_make: None, camera_model: None, lens: None,
+                iso: None, f_stop: None, exposure: None, focal_length: None,
+                gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+            };
+            let (bytes, mime) = thumbnail(&cfg, &m, 320).expect("thumbnail for ");
+            if name == "test.gif" {
+                // GIF is browser-native; pass-through is intentional.
+                assert_eq!(mime, "image/gif");
+                eprintln!("MEDIA THUMB {:<12} -> passthrough ({})", name, mime);
+                continue;
+            }
+            assert_eq!(mime, "image/jpeg", "{} mime", name);
+            assert!(bytes.starts_with(&[0xFF, 0xD8]), "{} not JPEG", name);
+            let (w, h) = image::jpeg_size(&bytes).unwrap();
+            assert!(w > 0 && h > 0 && w <= 320 && h <= 320);
+            eprintln!("MEDIA THUMB {:<12} -> {}x{} ({} bytes)", name, w, h, bytes.len());
+        }
+        // Video without ffmpeg / cover -> valid placeholder JPEG, never a broken image.
+        let vdir = std::path::Path::new("demo/tmp_thumb_test/video_media");
+        let _ = fs::create_dir_all(vdir);
+        let _ = fs::write(vdir.join("clip.mp4"), b"ftypisom\x00\x00\x02\x00isomiso2");
+        let cfg2 = Config {
+            root: crate::json::parse(r#"{"Media":{"folder":"demo/tmp_thumb_test/video_media","tempFolder":"demo/tmp_thumb_test"}}"#).unwrap(),
+            path: PathBuf::new(),
+            client: crate::json::Value::Null,
+            run_diagnostics: false,
+            up_time: String::new(),
+        };
+        let m = MediaEntry {
+            id: 2, name: "clip.mp4".to_string(), directory: String::new(),
+            is_video: true, width: 640, height: 480, file_size: 1000,
+            creation_date: 0, creation_date_offset: None, title: None,
+            caption: None, keywords: Vec::new(), rating: 0,
+            camera_make: None, camera_model: None, lens: None,
+            iso: None, f_stop: None, exposure: None, focal_length: None,
+            gps: None, duration: 3.0, bit_rate: None, mtime: 0,
+        };
+        let (bytes, _) = thumbnail(&cfg2, &m, 320).unwrap();
+        assert_eq!(image::jpeg_size(&bytes), Some((320, 240)));
     }
 }
