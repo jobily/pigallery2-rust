@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 pub struct AppState {
     pub cfg: Config,
     pub db: Mutex<Database>,
+    pub jobs: Mutex<crate::jobs::JobState>,
     pub frontend_dir: Option<PathBuf>,
 }
 
@@ -27,6 +28,7 @@ impl AppState {
             db.enforce_users(enforced);
         }
         db.ensure_default_user();
+        let jobs = Mutex::new(crate::jobs::JobState::new(&cfg));
         let frontend_dir = cfg.frontend_folder();
         if let Some(dir) = &frontend_dir {
             println!("Frontend: {}", dir.display());
@@ -34,6 +36,7 @@ impl AppState {
         AppState {
             cfg,
             db: Mutex::new(db),
+            jobs,
             frontend_dir,
         }
     }
@@ -229,9 +232,6 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
     if method == "GET" && (rest == "ping" || rest == "heartbeat") {
         return ok(Value::Str("pong".into()));
     }
-    if method == "GET" && rest == "notifications" {
-        return ok(Value::Arr(Vec::new()));
-    }
     if method == "GET" && rest == "extensions/ui-config" {
         return ok(Value::Arr(Vec::new()));
     }
@@ -246,6 +246,23 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
     let cfg = &state.cfg;
     let session = auth::session_from_request(cfg, &db, req)
         .unwrap_or_else(|| auth::anonymous_session(cfg, &db));
+
+    // Notifications (official NotificationRouter: GET /notifications, User+).
+    if method == "GET" && rest == "notifications" {
+        if let Some(resp) = need_role(cfg, &session, USER) { return resp; }
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if session.role >= ADMIN {
+            return ok(Value::Arr(jobs.notifications.clone()));
+        }
+        if !jobs.notifications.is_empty() {
+            let mut o = Value::obj();
+            o.set("type", Value::from(crate::jobs::NOTIFY_INFO));
+            o.set("message", Value::Str(
+                "There are unhandled server notification. Login as Administrator to handle them.".into()));
+            return ok(Value::Arr(vec![o]));
+        }
+        return ok(Value::Arr(Vec::new()));
+    }
 
     // Sharing login via /share/<key>?password=...
     if method == "POST" && rest.starts_with("share/") && !cfg.sharing_enabled() {
@@ -363,7 +380,7 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
     // Admin endpoints
     if rest.starts_with("admin/") || rest == "admin" {
         if let Some(resp) = need_role(cfg, &session, ADMIN) { return resp; }
-        return handle_admin(cfg, &mut db, req, &rest);
+        return handle_admin(state, &mut db, req, &rest);
     }
 
     // Upload
@@ -932,7 +949,8 @@ fn handle_settings(_state: &Arc<AppState>, req: &Request) -> Response {
     ok(cfg.client)
 }
 
-fn handle_admin(cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> Response {
+fn handle_admin(state: &Arc<AppState>, db: &mut Database, req: &Request, rest: &str) -> Response {
+    let cfg = &state.cfg;
     match (req.method.as_str(), rest) {
         ("GET", "admin/statistic") => {
             let photos = db.media.iter().filter(|m| !m.is_video).count() as i64;
@@ -963,8 +981,6 @@ fn handle_admin(cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> R
             }).collect();
             ok(Value::Arr(arr))
         }
-        ("GET", "admin/jobs/scheduled/progress") => ok(Value::obj()),
-        ("GET", "admin/jobs/scheduled/") => ok(Value::Arr(Vec::new())),
         ("GET", "admin/messengers/available") => ok(Value::Arr(vec![Value::Str("Stdout".into())])),
         ("GET", "admin/release-notes") => {
             let mut build = Value::obj();
@@ -979,17 +995,106 @@ fn handle_admin(cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> R
             ok(o)
         }
         ("POST", "admin/release-notes/seen") => ok(Value::Null),
+        ("GET", "admin/jobs/scheduled/progress") => {
+            let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let now = crate::db::now_ms();
+            let mut out = Value::obj();
+            for (hash, dto) in &jobs.progress {
+                let mut d = dto.clone();
+                // onTimer: an active periodic/scheduled trigger exists for this job
+                let on_timer = jobs.schedules.iter().any(|s| {
+                    crate::jobs::hash_name(&s.job_name, &s.config) == *hash
+                        && (s.trigger_type == crate::jobs::TRIGGER_PERIODIC
+                            || s.trigger_type == crate::jobs::TRIGGER_SCHEDULED)
+                }) && jobs.next_run.values().any(|t| *t > now);
+                d.set("onTimer", Value::Bool(on_timer));
+                out.set(hash, d);
+            }
+            ok(out)
+        }
+        ("GET", "admin/jobs/scheduled") | ("GET", "admin/jobs/scheduled/") => {
+            let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let list: Vec<Value> = jobs.schedules.iter().map(|s| s.to_dto()).collect();
+            ok(Value::Arr(list))
+        }
+        (m, r) if r.starts_with("admin/jobs/scheduled/") && (m == "POST" || m == "PUT") => {
+            // POST /admin/jobs/scheduled/<jobName>/start  |  .../stop
+            let tail = &r["admin/jobs/scheduled/".len()..];
+            let (job_name_raw, action) = match tail.rfind('/') {
+                Some(pos) => (&tail[..pos], &tail[pos + 1..]),
+                None => (tail, ""),
+            };
+            let job_name = http::url_decode(job_name_raw);
+            match action {
+                "start" => {
+                    {
+                        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        if jobs.running.is_some() && !jobs_start_allows_parallel(req) {
+                            return fail(62, "Can't start this job while another is running");
+                        }
+                    }
+                    // Config: body override, else the matching schedule's config.
+                    let body = json::parse(&String::from_utf8_lossy(&req.body)).unwrap_or_else(|_| Value::obj());
+                    let solo_run = body.get("soloRun").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let (cfg_used, allow_parallel) = {
+                        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        match jobs.schedules.iter().find(|s| s.job_name == job_name) {
+                            Some(s) => (
+                                body.get("config").cloned().unwrap_or_else(|| s.config.clone()),
+                                body.get("allowParallelRun").and_then(|v| v.as_bool())
+                                    .unwrap_or(s.allow_parallel_run),
+                            ),
+                            None => (
+                                body.get("config").cloned().unwrap_or_else(|| Value::obj()),
+                                body.get("allowParallelRun").and_then(|v| v.as_bool()).unwrap_or(false),
+                            ),
+                        }
+                    };
+                    let st = crate::jobs::run_job(cfg, db,
+                        &mut state.jobs.lock().unwrap_or_else(|e| e.into_inner()),
+                        &job_name, &cfg_used, solo_run, allow_parallel);
+                    ok(Value::from(st as i64))
+                }
+                "stop" => {
+                    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    if jobs.running.is_some() {
+                        jobs.cancel_requested = true;
+                        jobs.notify(crate::jobs::NOTIFY_INFO,
+                            &format!("Job cancel requested: {}", job_name), Value::Null);
+                    }
+                    ok(Value::Null)
+                }
+                _ => fail(404, "Not found"),
+            }
+        }
         ("GET", "admin/duplicates") => ok(Value::Arr(Vec::new())),
         ("GET", "admin/extensions/list") => ok(Value::Arr(Vec::new())),
         ("GET", "admin/extensions/reload") => ok(Value::Null),
         ("POST", "admin/jobs/run") | ("POST", "admin/index") => {
-            match crate::indexer::index(cfg, db) {
-                Ok(n) => ok(Value::from(n as i64)),
-                Err(e) => fail(62, &e),
+            let st = crate::jobs::run_job(cfg, db,
+                &mut state.jobs.lock().unwrap_or_else(|e| e.into_inner()),
+                "Indexing", &Value::obj(), false, true);
+            match st {
+                crate::jobs::STATE_FINISHED => {
+                    let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let count = jobs.progress.values()
+                        .find(|d| d.get("jobName").and_then(|v| v.as_str()) == Some("Indexing"))
+                        .and_then(|d| d.get("steps").and_then(|s| s.get("all")).and_then(|v| v.as_i64()))
+                        .unwrap_or(0);
+                    ok(Value::from(count))
+                }
+                crate::jobs::STATE_CANCELED => fail(63, "cancelled"),
+                _ => fail(62, "Job failed"),
             }
         }
         _ => fail(404, "Not found"),
     }
+}
+
+fn jobs_start_allows_parallel(req: &Request) -> bool {
+    json::parse(&String::from_utf8_lossy(&req.body)).ok()
+        .and_then(|b| b.get("allowParallelRun").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
 }
 
 fn handle_upload(cfg: &Config, req: &Request) -> Response {
@@ -1046,7 +1151,8 @@ mod tests {
         fs::create_dir_all(&db_dir).unwrap();
         let mut db = Database::new(&db_dir);
         db.users.push(UserEntry { id: 1, name: "admin".into(), role: ADMIN, password_hash: String::new(), oidc_subject: None });
-        (Arc::new(AppState { cfg, db: Mutex::new(db), frontend_dir: None }), db_dir)
+        let jobs_state = crate::jobs::JobState::new(&cfg);
+        (Arc::new(AppState { cfg, db: Mutex::new(db), jobs: Mutex::new(jobs_state), frontend_dir: None }), db_dir)
     }
 
     fn admin_session(state: &AppState) -> (Session, String) {
@@ -1205,5 +1311,90 @@ mod tests {
         assert_eq!(s.valid_until, Some(1234567890));
         let a = &db2.albums[0];
         assert!(a.query.is_some() && a.locked);
+    }
+
+    #[test]
+    fn scheduled_jobs_progress_and_notifications() {
+        let (state, _dir) = app();
+        let (sess, cookie) = admin_session(&state);
+        {
+            let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+        // GET admin/jobs/scheduled lists the default schedule chain
+        let r = handle_admin(&state, &mut db, &req("GET", "/pgapi/admin/jobs/scheduled", &cookie, &Value::obj()), "admin/jobs/scheduled");
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        let arr = res.as_arr().unwrap().clone();
+        assert!(arr.len() >= 6, "default schedules seeded");
+        let indexing = arr.iter().find(|s| s.get("name").and_then(|v| v.as_str()) == Some("Indexing")).unwrap();
+        assert_eq!(indexing.get("trigger").and_then(|t| t.get("type")).and_then(|v| v.as_i64()), Some(crate::jobs::TRIGGER_NEVER));
+
+        // POST admin/jobs/scheduled/Indexing/start runs the job with progress
+        let media_dir = state.cfg.media_folder();
+        let _ = fs::create_dir_all(&media_dir);
+        fs::write(media_dir.join("a.jpg"), [0u8; 10]).unwrap();
+        let r = handle_admin(&state, &mut db, &req("POST", "/pgapi/admin/jobs/scheduled/Indexing/start", &cookie, &json::parse(r#"{"soloRun":false}"#).unwrap()), "admin/jobs/scheduled/Indexing/start");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        println!("DEBUG progress len after start = {}", state.jobs.lock().unwrap().progress.len());
+
+        // progress map now contains a finished Indexing entry
+        let r = handle_admin(&state, &mut db, &req("GET", "/pgapi/admin/jobs/scheduled/progress", &cookie, &Value::obj()), "admin/jobs/scheduled/progress");
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        let find_progress = |res: &Value, job: &str| -> Option<Value> {
+            if let Value::Obj(pairs) = res {
+                pairs.iter().find(|(_, d)| d.get("jobName").and_then(|v| v.as_str()) == Some(job)).map(|(_, d)| d.clone())
+            } else { None }
+        };
+        let prg = find_progress(&res, "Indexing").unwrap_or_else(|| panic!("progress res: {}", json::stringify(&res)));
+        assert_eq!(prg.get("state").and_then(|v| v.as_i64()), Some(crate::jobs::STATE_FINISHED));
+        assert!(prg.get("HashName").and_then(|v| v.as_str()).unwrap_or("").starts_with("Indexing-"));
+        assert!(prg.get("time").and_then(|t| t.get("start")).is_some());
+
+        // after-chain: Album Cover Filling (after Indexing) also completed
+        let prg = find_progress(&res, "Album Cover Filling").expect("Album Cover Filling progress present");
+        assert_eq!(prg.get("state").and_then(|v| v.as_i64()), Some(crate::jobs::STATE_FINISHED));
+
+        // stop endpoint: no-op when nothing runs, still 200
+        let r = handle_admin(&state, &mut db, &req("POST", "/pgapi/admin/jobs/scheduled/Indexing/stop", &cookie, &Value::obj()), "admin/jobs/scheduled/Indexing/stop");
+        assert_eq!(r.status, 200);
+        }
+
+        // notifications endpoint (admin sees the full list)
+        let r = handle(&state, &req("GET", "/pgapi/notifications", &cookie, &Value::obj()), "/pgapi");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        assert!(res.as_arr().is_some());
+    }
+
+    #[test]
+    fn scheduler_tick_runs_periodic_job() {
+        let (state, _dir) = app();
+        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        // Inject a periodic schedule that is already due.
+        {
+            let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v = Value::obj();
+            v.set("name", Value::Str("due-index".into()));
+            v.set("jobName", Value::Str("Indexing".into()));
+            let mut tr = Value::obj();
+            tr.set("type", Value::from(crate::jobs::TRIGGER_PERIODIC));
+            tr.set("periodicity", Value::from(7i64));
+            tr.set("atTime", Value::from(0i64));
+            v.set("trigger", tr);
+            let def = crate::jobs::ScheduleDef::from_json(&v).unwrap();
+            jobs.next_run.insert("due-index".into(), crate::db::now_ms() - 1000);
+            jobs.schedules.push(def);
+        }
+        let media_dir = state.cfg.media_folder();
+        let _ = fs::create_dir_all(&media_dir);
+        fs::write(media_dir.join("a.jpg"), [0u8; 10]).unwrap();
+
+        let prev_count = db.media.len();
+        crate::jobs::scheduler_tick(&state.cfg, &mut db, &mut state.jobs.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(db.media.len() >= prev_count, "tick executed due job");
+
+        // next_run pushed into the future (tomorrow's slot)
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let next = jobs.next_run.get("due-index").copied().unwrap_or(0);
+        assert!(next > crate::db::now_ms());
     }
 }

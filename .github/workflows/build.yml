@@ -40,9 +40,10 @@ jobs:
       matrix:
         # Artifacts are grouped by CPU architecture:
         # armv7   -> 玩客云 wanos (S805)
-        # aarch64 -> 比特米盒 HiNAS (S905X) 和 我家云 L1 Pro (RK3328) 共用同一个产物
-        # x64     -> Windows 10/11 64 位
-        # x86     -> Linux 32 位 / Windows 32 位
+        # aarch64 -> 比特米盒 HiNAS (S905X) / 我家云 L1 Pro (RK3328) / 飞牛 OS ARM 共用
+        # x86     -> Linux 32 位
+        # x86_64  -> 通用 Linux 64 位（含飞牛 OS fnOS）
+        # windows -> x64 / x86 / arm64
         include:
           - box: wanos (玩客云 S805 / armv7l)
             os: ubuntu-latest
@@ -56,14 +57,10 @@ jobs:
             os: ubuntu-latest
             target: i686-unknown-linux-musl
             output: pigallery2_rust_linux_x86
-          - box: linux-x86_64 (通用 Linux 64 位 x86_64)
+          - box: linux-x86_64 (通用 Linux 64 位，含飞牛 OS fnOS)
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             output: pigallery2_rust_linux_x86_64
-          - box: fnos (飞牛 OS fnOS / x86_64，Debian 系)
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            output: pigallery2_rust_fnos_x86_64
           - box: windows-x64 (Windows 10/11 x64)
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -72,6 +69,10 @@ jobs:
             os: windows-latest
             target: i686-pc-windows-msvc
             output: pigallery2_rust_windows_x86.exe
+          - box: windows-arm64 (Windows on ARM / aarch64)
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            output: pigallery2_rust_windows_arm64.exe
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust target
@@ -126,9 +127,9 @@ jobs:
           test -f dist/pigallery2_rust_aarch64
           test -f dist/pigallery2_rust_linux_x86
           test -f dist/pigallery2_rust_linux_x86_64
-          test -f dist/pigallery2_rust_fnos_x86_64
           test -f dist/pigallery2_rust_windows_x64.exe
           test -f dist/pigallery2_rust_windows_x86.exe
+          test -f dist/pigallery2_rust_windows_arm64.exe
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -136,7 +137,7 @@ jobs:
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::7}"
           TAG="v${RELEASE_VERSION}"
-          NOTES=$(printf 'PiGallery 2 (Rust 重写) v%s 构建产物，commit %s：\n\n按 CPU 架构区分，共 7 个产物：\n- pigallery2_rust_armv7：玩客云 wanos（S805 / armv7l），armv7-unknown-linux-musleabihf 静态二进制\n- pigallery2_rust_aarch64：64 位 ARM 通用，比特米盒 HiNAS（S905X）、我家云 L1 Pro（RK3328）以及飞牛 OS ARM 设备共用，aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86：Linux 32 位 x86，i686-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86_64：通用 Linux 64 位 x86_64，x86_64-unknown-linux-musl 静态二进制\n- pigallery2_rust_fnos_x86_64：飞牛 OS（fnOS，Debian 系）x86_64 专用，x86_64-unknown-linux-musl 静态二进制\n- pigallery2_rust_windows_x64.exe：Windows 10/11 x64，x86_64-pc-windows-msvc\n- pigallery2_rust_windows_x86.exe：Windows 32 位 x86，i686-pc-windows-msvc\n\n零第三方依赖，单文件二进制，内建 Web 前端，兼容 PiGallery 2 的 /pgapi 接口与 config.json。\n默认端口 8080，可用 CLI 覆盖：--Server-port=8080 --Media-folder=/photos --Database-dbFolder=/opt/pigallery2/db --Frontend-folder=/opt/pigallery2/dist --Users-authenticationRequired=false。\n默认管理员账号 admin / admin（首次运行自动创建，请尽快修改）。\n' "$RELEASE_VERSION" "$SHORT_SHA")
+          NOTES=$(printf 'PiGallery 2 (Rust 重写) v%s 构建产物，commit %s：\n\n按 CPU 架构区分，共 7 个产物：\n- pigallery2_rust_armv7：玩客云 wanos（S805 / armv7l），armv7-unknown-linux-musleabihf 静态二进制\n- pigallery2_rust_aarch64：64 位 ARM 通用，比特米盒 HiNAS（S905X）、我家云 L1 Pro（RK3328）以及飞牛 OS ARM 设备共用，aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86：Linux 32 位 x86，i686-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86_64：通用 Linux 64 位 x86_64（含飞牛 OS fnOS），x86_64-unknown-linux-musl 静态二进制\n- pigallery2_rust_windows_x64.exe：Windows 10/11 x64，x86_64-pc-windows-msvc\n- pigallery2_rust_windows_x86.exe：Windows 32 位 x86，i686-pc-windows-msvc\n- pigallery2_rust_windows_arm64.exe：Windows on ARM，aarch64-pc-windows-msvc\n\n本版新增：计划任务（Jobs.scheduled 定时/周期/级联触发）与通知（/pgapi/notifications）；语言前缀路径（如 /da/gallery）自动重定向回原路由。\n\n零第三方依赖，单文件二进制，内建 Web 前端，兼容 PiGallery 2 的 /pgapi 接口与 config.json。\n默认端口 8080，可用 CLI 覆盖：--Server-port=8080 --Media-folder=/photos --Database-dbFolder=/opt/pigallery2/db --Frontend-folder=/opt/pigallery2/dist --Users-authenticationRequired=false。\n默认管理员账号 admin / admin（首次运行自动创建，请尽快修改）。\n' "$RELEASE_VERSION" "$SHORT_SHA")
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else

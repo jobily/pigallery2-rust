@@ -14,6 +14,7 @@ mod frontend_assets;
 mod http;
 mod image;
 mod indexer;
+mod jobs;
 mod json;
 mod media;
 mod pack;
@@ -54,6 +55,18 @@ fn main() {
                 Ok(n) => println!("Indexed {} media items", n),
                 Err(e) => eprintln!("[index] {}", e),
             }
+        });
+    }
+
+    // Scheduled jobs (Jobs.scheduled config): tick every 10s and run any due
+    // periodic / absolute-time job. `after` chains run inside the job runner.
+    {
+        let sch_state = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let mut db = sch_state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let mut jobs = sch_state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            crate::jobs::scheduler_tick(&sch_state.cfg, &mut db, &mut jobs);
         });
     }
 
@@ -111,6 +124,20 @@ fn dispatch(state: &Arc<api::AppState>, req: &http::Request) -> http::Response {
     // Static frontend (external Angular dist or built-in UI)
     let rel = local.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
+
+    // Browser translate plugins rewrite URLs to language-prefixed paths like
+    // /da/gallery or /zh-cn/albums; redirect back to the unprefixed route so
+    // the SPA router can match it instead of showing "page not found".
+    let first = rel.split('/').next().unwrap_or("");
+    if is_language_prefix(first) {
+        let rest = &local[first.len() + 1..];
+        let mut location = base.clone();
+        if !location.ends_with('/') { location.push('/'); }
+        location.push_str(rest.trim_start_matches('/'));
+        return http::Response::text(302, "")
+            .with_header("Location", &location);
+    }
+
     if let Some(dir) = &state.frontend_dir {
         if let Some(p) = http::safe_join(dir, rel) {
             if p.is_file() {
@@ -162,4 +189,21 @@ fn language_of(req: &http::Request) -> String {
     let lang = req.cookie("pigallery2-lang").unwrap_or_else(|| "en".to_string());
     let first = lang.split(',').next().unwrap_or("en").trim();
     if first.starts_with("zh") { "zh".to_string() } else { "en".to_string() }
+}
+
+/// Recognise BCP-47-ish language tags used as URL prefixes: "da", "de",
+/// "zh-cn", "pt-br". Two/three lowercase letters plus an optional -XX/-XXX
+/// suffix. Real app routes (gallery, faces, albums, share, ...) never match.
+fn is_language_prefix(seg: &str) -> bool {
+    let mut parts = seg.split('-');
+    let first = parts.next().unwrap_or("");
+    if !(2..=3).contains(&first.len()) || !first.chars().all(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(p) => (2..=4).contains(&p.len())
+            && p.chars().all(|c| c.is_ascii_alphanumeric())
+            && parts.next().is_none(),
+    }
 }

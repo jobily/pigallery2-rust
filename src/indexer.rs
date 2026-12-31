@@ -54,6 +54,16 @@ fn excluded_file(name: &str, cfg: &Config) -> bool {
 
 /// Full (re)index of the media folder. Preserves IDs of previously indexed files.
 pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
+    index_progress(cfg, db, &mut |_, _, _| true)
+}
+
+/// Same as `index`, reporting progress via `progress(seen, done, step)` and
+/// aborting with Err("cancelled") when the callback returns false.
+pub fn index_progress(
+    cfg: &Config,
+    db: &mut Database,
+    progress: &mut dyn FnMut(u64, u64, &str) -> bool,
+) -> Result<usize, String> {
     let root = cfg.media_folder();
     if !root.is_dir() {
         return Err(format!("Media folder does not exist: {}", root.display()));
@@ -150,6 +160,9 @@ pub fn index(cfg: &Config, db: &mut Database) -> Result<usize, String> {
                         build_media(cfg, db, &path, &rel_dir, &name, is_video, file_size, mtime, None)
                     };
                     new_media.push(entry);
+                    if !progress(new_media.len() as u64, new_media.len() as u64, "Indexing") {
+                        return Err("cancelled".to_string());
+                    }
                 } else if is_metafile(&ext, cfg) {
                     let id = old_mf_ids.get(&(rel_dir.clone(), name.clone())).copied()
                         .unwrap_or_else(|| db.alloc_id());
