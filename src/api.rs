@@ -1243,19 +1243,22 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn test_cfg() -> Config {
-        let root = crate::json::parse(r#"{
-            "Server": {"port": 0, "authenticationRequired": true, "sessionTimeout": 3600},
-            "Sharing": {"enabled": true, "passwordRequired": false, "sharingKeyLength": 8},
-            "Media": {"folder": "demo/tmp_api_test/media", "tempFolder": "demo/tmp_api_test/temp"},
-            "Database": {"dbFolder": "demo/tmp_api_test/db"},
-            "Album": {"enabled": true}
-        }"#).unwrap();
+    fn test_cfg(name: &str) -> Config {
+        let base = format!("demo/tmp_api_test_{}", name);
+        let root = crate::json::parse(&format!(r#"{{
+            "Server": {{"port": 0, "authenticationRequired": true, "sessionTimeout": 3600}},
+            "Sharing": {{"enabled": true, "passwordRequired": false, "sharingKeyLength": 8}},
+            "Media": {{"folder": "{base}/media", "tempFolder": "{base}/temp"}},
+            "Database": {{"dbFolder": "{base}/db"}},
+            "Album": {{"enabled": true}}
+        }}"#, base = base)).unwrap();
         Config { root, path: PathBuf::new(), client: Value::Null, run_diagnostics: false, up_time: String::new() }
     }
 
-    fn app() -> (Arc<AppState>, PathBuf) {
-        let cfg = test_cfg();
+    /// Each test gets its own demo/<name> directory: tests run concurrently
+    /// (CI default thread count) and must not share the media/db folders.
+    fn app(name: &str) -> (Arc<AppState>, PathBuf) {
+        let cfg = test_cfg(name);
         let db_dir = cfg.db_folder();
         let _ = fs::remove_dir_all(&db_dir);
         fs::create_dir_all(&db_dir).unwrap();
@@ -1294,7 +1297,7 @@ mod tests {
 
     #[test]
     fn saved_search_crud() {
-        let (state, _dir) = app();
+        let (state, _dir) = app("saved_search");
         let (sess, cookie) = admin_session(&state);
         let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1327,7 +1330,7 @@ mod tests {
 
     #[test]
     fn sharing_crud_and_login() {
-        let (state, _dir) = app();
+        let (state, _dir) = app("sharing_crud");
         let (sess, cookie) = admin_session(&state);
         let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1394,7 +1397,7 @@ mod tests {
 
     #[test]
     fn sharing_db_roundtrip() {
-        let (state, _dir) = app();
+        let (state, _dir) = app("sharing_roundtrip");
         let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         db.sharings.push(SharingEntry {
             id: 7, key: "k12345678".into(), query: json::parse(r#"{"type":100,"value":"2026"}"#).unwrap(),
@@ -1425,7 +1428,7 @@ mod tests {
 
     #[test]
     fn scheduled_jobs_progress_and_notifications() {
-        let (state, _dir) = app();
+        let (state, _dir) = app("jobs_progress");
         let (sess, cookie) = admin_session(&state);
         {
             let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -1477,7 +1480,7 @@ mod tests {
 
     #[test]
     fn scheduler_tick_runs_periodic_job() {
-        let (state, _dir) = app();
+        let (state, _dir) = app("scheduler_tick");
         let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         // Inject a periodic schedule that is already due.
         {
@@ -1510,7 +1513,7 @@ mod tests {
 
     #[test]
     fn persons_list_favourite_and_search() {
-        let (state, _dir) = app();
+        let (state, _dir) = app("persons");
         let (sess, cookie) = admin_session(&state);
         let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
