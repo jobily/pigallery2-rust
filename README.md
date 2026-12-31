@@ -53,7 +53,7 @@ TARGET=armv7-unknown-linux-musleabihf OUT=dist/pigallery2_rust_armv7 sh build.sh
    - `pigallery2_rust_fnos_x86_64` — 飞牛 OS（fnOS / x86_64，Debian 系）；fnOS ARM 设备用 aarch64 产物
    - `pigallery2_rust_windows_x86.exe` — Windows 32 位 x86
 
-版本号由仓库根目录的 `VERSION` 文件驱动（当前 `1.3`）；每次功能更新递增，Release tag 为 `v1.3`、`v1.3`、… 依此类推。
+版本号由仓库根目录的 `VERSION` 文件驱动（当前 `1.3`）；每次功能更新递增，Release tag 为 `v1.3`、`v1.4`、… 依此类推。
 
 到 [Releases](https://github.com/jobily/pigallery2-rust/releases) 下载对应平台的单个文件即可，无需安装任何依赖。
 
