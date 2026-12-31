@@ -2,6 +2,18 @@
 //! (JPEG / PNG / WebP decode, embedded RAW/HEIC preview decode, JPEG encode).
 //! No external crates, no libvips, no ImageMagick required.
 
+/// A face region parsed from XMP `mwg-rs:Regions` (MWG face regions, as
+/// written by Picasa / Lightroom / exiftool). Coordinates are the raw
+/// stArea ratios (centre-based): x/y centre, w/h extent.
+#[derive(Clone, Debug)]
+pub struct XmpFace {
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ImageMeta {
     pub width: u32,
@@ -20,6 +32,7 @@ pub struct ImageMeta {
     pub keywords: Vec<String>,
     pub rating: Option<u32>,
     pub orientation: Option<u32>,
+    pub faces: Vec<XmpFace>,
 }
 
 pub fn image_size(data: &[u8]) -> Option<(u32, u32)> {
@@ -386,6 +399,94 @@ fn parse_xmp(data: &[u8], m: &mut ImageMeta) {
     if let Some(kw) = xmp_keywords(&s) {
         m.keywords = kw;
     }
+    m.faces = xmp_faces(&s);
+}
+
+/// Parse MWG face regions (`mwg-rs:Regions/RegionList`) from an XMP packet.
+/// Handles both the Lightroom structure (attributes on `rdf:Description`)
+/// and the flat exiftool structure (attributes on `rdf:li` / child elements).
+fn xmp_faces(s: &str) -> Vec<XmpFace> {
+    let body = match xmp_body(s, "mwg-rs:Regions") {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let list = xmp_body(body, "mwg-rs:RegionList").unwrap_or(body);
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = list[pos..].find("<rdf:li") {
+        let start = pos + rel;
+        let tail = &list[start..];
+        // End of this region entry: the next <rdf:li or the list close tag
+        let end_rel = tail[1..].find("<rdf:li")
+            .or_else(|| tail.find("</mwg-rs:RegionList>"))
+            .map(|p| p + 1)
+            .unwrap_or(tail.len());
+        let block = &tail[..end_rel];
+        pos = start + end_rel;
+
+        let name = attr_val(block, "mwg-rs:Name").map(|s| s.to_string())
+            .or_else(|| tag_text(block, "mwg-rs:Name"));
+        let ty = attr_val(block, "mwg-rs:Type").map(|s| s.to_string())
+            .or_else(|| tag_text(block, "mwg-rs:Type"));
+        // Area can be attributes on mwg-rs:Area (stArea:w/h/x/y or w/h/x/y)
+        let area = match block.find("mwg-rs:Area") {
+            Some(p) => &block[p..],
+            None => block,
+        };
+        let get = |names: &[&str]| -> Option<f64> {
+            names.iter().find_map(|n| attr_val(area, n).and_then(|v| v.parse::<f64>().ok()))
+        };
+        if let (Some(name), w, h, x, y) = (
+            name,
+            get(&["stArea:w", "w"]),
+            get(&["stArea:h", "h"]),
+            get(&["stArea:x", "x"]),
+            get(&["stArea:y", "y"]),
+        ) {
+            if w.is_some() && h.is_some() && x.is_some() && y.is_some()
+                && ty.as_deref().map(|t| t.eq_ignore_ascii_case("Face")).unwrap_or(true)
+            {
+                out.push(XmpFace {
+                    name: decode_xml_entities(name.trim()),
+                    x: x.unwrap_or(0.0),
+                    y: y.unwrap_or(0.0),
+                    w: w.unwrap_or(0.0),
+                    h: h.unwrap_or(0.0),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Value of `prefix:attr="value"` anywhere in the block (any quote style).
+fn attr_val<'a>(s: &'a str, full_name: &str) -> Option<&'a str> {
+    let needle = format!("{}=", full_name);
+    let mut search = 0;
+    while let Some(rel) = s[search..].find(&needle) {
+        let at = search + rel;
+        // Ensure the attribute name is not a suffix of a longer name
+        let before = s[..at].chars().next_back();
+        if before.map(|c| c.is_alphanumeric() || c == ':' || c == '-').unwrap_or(false) {
+            search = at + needle.len();
+            continue;
+        }
+        let rest = &s[at + needle.len()..];
+        let rest = rest.trim_start();
+        let q = rest.chars().next()?;
+        if q != '"' && q != '\'' { search = at + needle.len(); continue; }
+        let val = &rest[1..];
+        let end = val.find(q)?;
+        return Some(&val[..end]);
+    }
+    None
+}
+
+/// Text content of a `<prefix:name>value</prefix:name>` element.
+fn tag_text<'a>(s: &'a str, full_name: &str) -> Option<String> {
+    let body = xmp_body(s, full_name)?;
+    let val = strip_xml_tags(body);
+    if val.is_empty() { None } else { Some(val) }
 }
 
 fn xmp_body<'a>(s: &'a str, name: &str) -> Option<&'a str> {
@@ -569,8 +670,55 @@ pub fn make_thumbnail(data: &[u8], max_size: u32, quality: u8) -> Option<Vec<u8>
     None
 }
 
-fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
-    if w <= max && h <= max {
+/// Square face thumbnail: decode the source image, crop a square region
+/// around the face box (in original-image pixel coordinates), scale to
+/// `size` and encode as JPEG. Used for the person thumbnail endpoint.
+pub fn face_thumbnail(data: &[u8], box_px: [u32; 4], size: u32, quality: u8) -> Option<Vec<u8>> {
+    let rgb = if data.starts_with(&[0xFF, 0xD8]) {
+        decode_jpeg_rgb(data)?
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png_rgb(data)?
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        let img = crate::webp::decode_webp(data)?;
+        img.rgb
+    } else if let Some(jpg) = crate::preview::extract_embedded_jpeg(data) {
+        decode_jpeg_rgb(&jpg)?
+    } else {
+        return None;
+    };
+    let (iw, ih) = image_size(data)?;
+    if iw == 0 || ih == 0 || rgb.len() != iw as usize * ih as usize * 3 {
+        return None;
+    }
+    let (left, top, bw, bh) = (box_px[0] as i64, box_px[1] as i64, box_px[2] as i64, box_px[3] as i64);
+    if bw <= 0 || bh <= 0 { return None; }
+    // Square crop centred on the face box.
+    let side = bw.max(bh);
+    let cx = left + bw / 2;
+    let cy = top + bh / 2;
+    let x0 = (cx - side / 2).max(0) as usize;
+    let y0 = (cy - side / 2).max(0) as usize;
+    let side = side.min(iw.min(ih) as i64).max(1) as usize;
+    let (sw, sh) = if size > 0 { (size, size) } else { (side as u32, side as u32) };
+    let mut crop = vec![0u8; side * side * 3];
+    for y in 0..side {
+        let sy = (y0 + y).min(ih as usize - 1);
+        for x in 0..side {
+            let sx = (x0 + x).min(iw as usize - 1);
+            let dst = (y * side + x) * 3;
+            let src = (sy * iw as usize + sx) * 3;
+            crop[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
+        }
+    }
+    let resized = if sw == side as u32 {
+        crop
+    } else {
+        resize_rgb(&crop, side, side, sw as usize, sh as usize)
+    };
+    encode_jpeg(&resized, sw as usize, sh as usize, quality)
+}
+
+fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {    if w <= max && h <= max {
         return (w.max(1), h.max(1));
     }
     let scale = max as f64 / w.max(h) as f64;
@@ -1521,6 +1669,26 @@ mod tests {
     #[test]
     fn exif_date() {
         assert_eq!(exif_date_to_ms("2024:06:15 12:30:45"), Some(1718454645000));
+    }
+    #[test]
+    fn xmp_face_regions() {
+        // Lightroom style: attributes on rdf:Description + child Area element
+        let lr = r#"<mwg-rs:Regions><mwg-rs:RegionList>
+<rdf:li><rdf:Description mwg-rs:Name="Alice &amp; Bob" mwg-rs:Type="Face"><mwg-rs:Area stArea:w="0.2" stArea:h="0.3" stArea:x="0.5" stArea:y="0.4"/></rdf:Description></rdf:li>
+<rdf:li><rdf:Description mwg-rs:Name="Carol" mwg-rs:Type="Pet"><mwg-rs:Area stArea:w="0.1" stArea:h="0.1" stArea:x="0.2" stArea:y="0.2"/></rdf:Description></rdf:li>
+</mwg-rs:RegionList></mwg-rs:Regions>"#;
+        let faces = xmp_faces(lr);
+        assert_eq!(faces.len(), 1, "only Face type regions are kept");
+        assert_eq!(faces[0].name, "Alice & Bob");
+        assert!((faces[0].x - 0.5).abs() < 1e-9 && (faces[0].h - 0.3).abs() < 1e-9);
+        // exiftool style: attributes directly on rdf:li
+        let et = r#"<mwg-rs:Regions><mwg-rs:RegionList>
+<rdf:li mwg-rs:Name="Dave" mwg-rs:Type="Face"><mwg-rs:Area stArea:w="0.4" stArea:h="0.5" stArea:x="0.6" stArea:y="0.7"/></rdf:li>
+<rdf:li mwg-rs:Name="Erin" mwg-rs:Type="Face"><mwg-rs:Area stArea:w="0.4" stArea:h="0.5" stArea:x="0.1" stArea:y="0.1"/></rdf:li>
+</mwg-rs:RegionList></mwg-rs:Regions>"#;
+        let faces = xmp_faces(et);
+        assert_eq!(faces.len(), 2);
+        assert_eq!(faces[1].name, "Erin");
     }
     #[test]
     fn dct_roundtrip() {

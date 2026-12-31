@@ -48,11 +48,11 @@ jobs:
           - box: wanos (玩客云 S805 / armv7l)
             os: ubuntu-latest
             target: armv7-unknown-linux-musleabihf
-            output: pigallery2_rust_armv7
+            output: pigallery2_rust_linux_armv7
           - box: hinas+wojiayun (比特米盒 HiNAS S905X / 我家云 L1 Pro RK3328 / aarch64)
             os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-            output: pigallery2_rust_aarch64
+            output: pigallery2_rust_linux_aarch64
           - box: linux-x86 (Linux 32 位 x86)
             os: ubuntu-latest
             target: i686-unknown-linux-musl
@@ -123,8 +123,8 @@ jobs:
           ls -lh dist
           for f in dist/*; do file "$f"; test -s "$f"; done
           test $(ls dist/* | wc -l) -eq 7
-          test -f dist/pigallery2_rust_armv7
-          test -f dist/pigallery2_rust_aarch64
+          test -f dist/pigallery2_rust_linux_armv7
+          test -f dist/pigallery2_rust_linux_aarch64
           test -f dist/pigallery2_rust_linux_x86
           test -f dist/pigallery2_rust_linux_x86_64
           test -f dist/pigallery2_rust_windows_x64.exe
@@ -137,7 +137,7 @@ jobs:
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::7}"
           TAG="v${RELEASE_VERSION}"
-          NOTES=$(printf 'PiGallery 2 (Rust 重写) v%s 构建产物，commit %s：\n\n按 CPU 架构区分，共 7 个产物：\n- pigallery2_rust_armv7：玩客云 wanos（S805 / armv7l），armv7-unknown-linux-musleabihf 静态二进制\n- pigallery2_rust_aarch64：64 位 ARM 通用，比特米盒 HiNAS（S905X）、我家云 L1 Pro（RK3328）以及飞牛 OS ARM 设备共用，aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86：Linux 32 位 x86，i686-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86_64：通用 Linux 64 位 x86_64（含飞牛 OS fnOS），x86_64-unknown-linux-musl 静态二进制\n- pigallery2_rust_windows_x64.exe：Windows 10/11 x64，x86_64-pc-windows-msvc\n- pigallery2_rust_windows_x86.exe：Windows 32 位 x86，i686-pc-windows-msvc\n- pigallery2_rust_windows_arm64.exe：Windows on ARM，aarch64-pc-windows-msvc\n\n本版新增：计划任务（Jobs.scheduled 定时/周期/级联触发）与通知（/pgapi/notifications）；语言前缀路径（如 /da/gallery）自动重定向回原路由。\n\n零第三方依赖，单文件二进制，内建 Web 前端，兼容 PiGallery 2 的 /pgapi 接口与 config.json。\n默认端口 8080，可用 CLI 覆盖：--Server-port=8080 --Media-folder=/photos --Database-dbFolder=/opt/pigallery2/db --Frontend-folder=/opt/pigallery2/dist --Users-authenticationRequired=false。\n默认管理员账号 admin / admin（首次运行自动创建，请尽快修改）。\n' "$RELEASE_VERSION" "$SHORT_SHA")
+          NOTES=$(printf 'PiGallery 2 (Rust 重写) v%s 构建产物，commit %s：\n\n按 CPU 架构区分，共 7 个产物：\n- pigallery2_rust_linux_armv7：玩客云 wanos（S805 / armv7l），armv7-unknown-linux-musleabihf 静态二进制\n- pigallery2_rust_linux_aarch64：64 位 ARM 通用，比特米盒 HiNAS（S905X）、我家云 L1 Pro（RK3328）以及飞牛 OS ARM 设备共用，aarch64-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86：Linux 32 位 x86，i686-unknown-linux-musl 静态二进制\n- pigallery2_rust_linux_x86_64：通用 Linux 64 位 x86_64（含飞牛 OS fnOS），x86_64-unknown-linux-musl 静态二进制\n- pigallery2_rust_windows_x64.exe：Windows 10/11 x64，x86_64-pc-windows-msvc\n- pigallery2_rust_windows_x86.exe：Windows 32 位 x86，i686-pc-windows-msvc\n- pigallery2_rust_windows_arm64.exe：Windows on ARM，aarch64-pc-windows-msvc\n\n本版新增：人脸识别与人物页（/pgapi/person 系列接口、XMP mwg-rs 人脸区域解析、人物缩略图、person 搜索）；Linux ARM 产物统一加 linux 前缀（pigallery2_rust_linux_armv7 / linux_aarch64）。其他：计划任务（Jobs.scheduled 定时/周期/级联触发）与通知（/pgapi/notifications）；语言前缀路径（如 /da/gallery）自动重定向回原路由。\n\n零第三方依赖，单文件二进制，内建 Web 前端，兼容 PiGallery 2 的 /pgapi 接口与 config.json。\n默认端口 8080，可用 CLI 覆盖：--Server-port=8080 --Media-folder=/photos --Database-dbFolder=/opt/pigallery2/db --Frontend-folder=/opt/pigallery2/dist --Users-authenticationRequired=false。\n默认管理员账号 admin / admin（首次运行自动创建，请尽快修改）。\n' "$RELEASE_VERSION" "$SHORT_SHA")
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else

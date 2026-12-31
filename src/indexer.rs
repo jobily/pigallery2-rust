@@ -1,7 +1,7 @@
 //! Media folder indexing: recursive scan, EXIF/dimension extraction, directory caches.
 
 use crate::config::Config;
-use crate::db::{glob_match, Database, DirEntry, MediaEntry, MetaFileEntry};
+use crate::db::{glob_match, Database, DirEntry, Face, MediaEntry, MetaFileEntry};
 use crate::image;
 use std::collections::BTreeMap;
 use std::fs;
@@ -270,6 +270,7 @@ pub fn index_progress(
     db.dirs = dirs;
     db.metafiles = new_mf;
     db.indexed_at = crate::db::now_ms();
+    db.rebuild_persons();
     let _ = db.save();
     Ok(count)
 }
@@ -306,6 +307,7 @@ fn build_media(
         title: None,
         caption: None,
         keywords: Vec::new(),
+        faces: Vec::new(),
         rating: 0,
         camera_make: None,
         camera_model: None,
@@ -319,11 +321,12 @@ fn build_media(
         bit_rate: None,
         mtime,
     };
-    // Read header for size + EXIF (64 KB covers APP1/EXIF and SOF for typical photos)
+    // Read header for size + EXIF (256 KB also covers XMP packets with many
+    // face regions, which can exceed the old 64 KB window on large photos)
     let mut head = Vec::new();
     if let Ok(mut f) = fs::File::open(path) {
         use std::io::Read;
-        let mut buf = [0u8; 65536];
+        let mut buf = [0u8; 262144];
         match f.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => head.extend_from_slice(&buf[..n]),
@@ -345,6 +348,25 @@ fn build_media(
     m.exposure = meta.exposure;
     m.focal_length = meta.focal_length;
     m.gps = meta.gps;
+    // Face regions from XMP mwg-rs: convert the stArea ratios (centre-based)
+    // into a pixel box (corner-based), mirroring MetadataLoader.mapFaces.
+    // No orientation swap: thumbnails/preview keep the raw pixel axes.
+    if !meta.faces.is_empty() && m.width > 0 && m.height > 0 {
+        let (w, h) = (m.width as f64, m.height as f64);
+        m.faces = meta.faces.iter().map(|f| {
+            let bw = (f.w * w).round() as i64;
+            let bh = (f.h * h).round() as i64;
+            let left = ((f.x * w).round() as i64 - bw / 2).max(0) as u32;
+            let top = ((f.y * h).round() as i64 - bh / 2).max(0) as u32;
+            Face { name: f.name.clone(), box_: Some([left, top, bw.max(0) as u32, bh.max(0) as u32]) }
+        }).collect();
+        // keywordsToPersons (default on): drop keywords equal to face names.
+        let ktp = cfg.get("Faces.keywordsToPersons").and_then(|v| v.as_bool()).unwrap_or(true);
+        if ktp {
+            let names: Vec<String> = m.faces.iter().map(|f| f.name.clone()).collect();
+            m.keywords.retain(|k| !names.iter().any(|n| n.eq_ignore_ascii_case(k)));
+        }
+    }
     if let Some(cd) = meta.creation_date.as_deref().and_then(image::exif_date_to_ms) {
         m.creation_date = cd;
     }

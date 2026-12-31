@@ -167,7 +167,8 @@ pub fn text_match(m: &MediaEntry, db: &Database, field: Field, value: &str, mt: 
         Field::Caption => m.caption.as_deref().map(cmp).unwrap_or(false),
         Field::Directory => cmp(&m.directory) || db.dir_by_path(&m.directory).map(|d| cmp(&d.name)).unwrap_or(false),
         Field::FileName => cmp(&m.name) || cmp(&m.full_rel()),
-        Field::Keyword | Field::Person => m.keywords.iter().any(|k| cmp(k)),
+        Field::Keyword => m.keywords.iter().any(|k| cmp(k)),
+        Field::Person => m.faces.iter().any(|f| cmp(&f.name)) || m.keywords.iter().any(|k| cmp(k)),
         Field::Position => cmp(&m.directory),
         Field::Title => m.title.as_deref().map(cmp).unwrap_or(false),
     }
@@ -365,12 +366,16 @@ pub fn sort_media<T: std::borrow::Borrow<MediaEntry>>(media: &mut [T], method: i
 pub fn autocomplete(db: &Database, value: &str) -> Value {
     let needle = value.trim().to_ascii_lowercase();
     let mut keywords = BTreeSet::new();
+    let mut persons = BTreeSet::new();
     let mut dirs = BTreeSet::new();
     let mut titles = BTreeSet::new();
     let mut files = BTreeSet::new();
     for m in &db.media {
         for k in &m.keywords {
             if needle.is_empty() || k.to_ascii_lowercase().contains(&needle) { keywords.insert(k.clone()); }
+        }
+        for f in &m.faces {
+            if needle.is_empty() || f.name.to_ascii_lowercase().contains(&needle) { persons.insert(f.name.clone()); }
         }
         if needle.is_empty() || m.directory.to_ascii_lowercase().contains(&needle) { dirs.insert(m.directory.clone()); }
         if let Some(t) = &m.title {
@@ -388,6 +393,7 @@ pub fn autocomplete(db: &Database, value: &str) -> Value {
     };
     let mut out = Value::obj();
     out.set("keywords", arr(&keywords, 20));
+    out.set("persons", arr(&persons, 20));
     out.set("directories", arr(&dirs, 20));
     out.set("titles", arr(&titles, 20));
     out.set("fileNames", arr(&files, 20));
@@ -405,7 +411,7 @@ mod tests {
             width: 100, height: 100, file_size: 1, creation_date: 0, creation_date_offset: None,
             title: None, caption: None, keywords: vec!["summer".into()], rating: 5,
             camera_make: None, camera_model: None, lens: None, iso: None, f_stop: None,
-            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0, faces: Vec::new(),
         };
         let db = Database::new(std::path::Path::new("target_test_search_db"));
         assert!(q.matches(&m, &db));
@@ -421,7 +427,7 @@ mod tests {
             width: 100, height: 100, file_size: 1, creation_date: 0, creation_date_offset: None,
             title: None, caption: None, keywords: vec![], rating: 0,
             camera_make: None, camera_model: None, lens: None, iso: None, f_stop: None,
-            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0, faces: Vec::new(),
         };
         let db = Database::new(std::path::Path::new("target_test_search_db2"));
         assert!(q.matches(&m, &db));

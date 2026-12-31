@@ -37,6 +37,24 @@ pub struct MediaEntry {
     pub duration: f64,
     pub bit_rate: Option<u64>,
     pub mtime: i64,
+    pub faces: Vec<Face>,
+}
+
+/// A named face on a media. `box_` is the pixel region (left, top, width,
+/// height) in the original image, when the source metadata had a region
+/// (MWG face regions). Keyword-derived persons have no box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub name: String,
+    pub box_: Option<[u32; 4]>,
+}
+
+/// A person seen in the gallery (official PersonEntry: name + isFavourite).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersonEntry {
+    pub id: u64,
+    pub name: String,
+    pub is_favourite: bool,
 }
 
 impl MediaEntry {
@@ -77,6 +95,21 @@ impl MediaEntry {
         if let Some(c) = &self.caption { m.set("caption", Value::Str(c.clone())); }
         if !self.keywords.is_empty() {
             m.set("keywords", Value::Arr(self.keywords.iter().map(|k| Value::Str(k.clone())).collect()));
+        }
+        if !self.faces.is_empty() {
+            m.set("faces", Value::Arr(self.faces.iter().map(|f| {
+                let mut fo = Value::obj();
+                fo.set("name", Value::Str(f.name.clone()));
+                if let Some([l, t, w, h]) = f.box_ {
+                    let mut b = Value::obj();
+                    b.set("left", Value::from(l as i64));
+                    b.set("top", Value::from(t as i64));
+                    b.set("width", Value::from(w as i64));
+                    b.set("height", Value::from(h as i64));
+                    fo.set("box", b);
+                }
+                fo
+            }).collect()));
         }
         if self.rating > 0 { m.set("rating", Value::from(self.rating as i64)); }
         if !self.is_video {
@@ -215,6 +248,7 @@ pub struct Database {
     pub users: Vec<UserEntry>,
     pub albums: Vec<AlbumEntry>,
     pub sharings: Vec<SharingEntry>,
+    pub persons: Vec<PersonEntry>,
     pub next_id: u64,
     pub indexed_at: i64,
     pub index_dir: PathBuf,
@@ -296,6 +330,33 @@ impl Database {
         self.sharings.iter().find(|s| s.key == key)
     }
 
+    /// Rebuild the persons table from the face regions on media entries.
+    /// Keeps the isFavourite flag of existing persons; names are sorted.
+    pub fn rebuild_persons(&mut self) {
+        use std::collections::BTreeMap;
+        let mut names: BTreeMap<String, ()> = BTreeMap::new();
+        for m in &self.media {
+            for f in &m.faces {
+                if !f.name.is_empty() {
+                    names.insert(f.name.clone(), ());
+                }
+            }
+        }
+        self.persons.retain(|p| names.contains_key(&p.name));
+        let mut next_pid = self.persons.iter().map(|p| p.id).max().unwrap_or(0);
+        for name in names.keys() {
+            if !self.persons.iter().any(|p| &p.name == name) {
+                next_pid += 1;
+                self.persons.push(PersonEntry { id: next_pid, name: name.clone(), is_favourite: false });
+            }
+        }
+        self.persons.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
+    pub fn person_by_name(&self, name: &str) -> Option<&PersonEntry> {
+        self.persons.iter().find(|p| p.name == name)
+    }
+
     pub fn to_json(&self) -> Value {
         let mut root = Value::obj();
         root.set("nextId", Value::from(self.next_id as i64));
@@ -316,6 +377,17 @@ impl Database {
             set_opt(&mut o, "caption", &m.caption);
             o.set("keywords", Value::Arr(m.keywords.iter().map(|k| Value::Str(k.clone())).collect()));
             o.set("rating", Value::from(m.rating as i64));
+            if !m.faces.is_empty() {
+                o.set("faces", Value::Arr(m.faces.iter().map(|f| {
+                    let mut fo = Value::obj();
+                    fo.set("name", Value::Str(f.name.clone()));
+                    match f.box_ {
+                        Some(b) => fo.set("box", Value::Arr(b.iter().map(|v| Value::from(*v as i64)).collect())),
+                        None => fo.set("box", Value::Null),
+                    }
+                    fo
+                }).collect()));
+            }
             set_opt(&mut o, "cameraMake", &m.camera_make);
             set_opt(&mut o, "cameraModel", &m.camera_model);
             set_opt(&mut o, "lens", &m.lens);
@@ -408,6 +480,15 @@ impl Database {
             sharings.push(o);
         }
         root.set("sharings", sharings);
+        let mut persons = Value::arr();
+        for p in &self.persons {
+            let mut o = Value::obj();
+            o.set("id", Value::from(p.id as i64));
+            o.set("name", Value::Str(p.name.clone()));
+            o.set("isFavourite", Value::Bool(p.is_favourite));
+            persons.push(o);
+        }
+        root.set("persons", persons);
         root
     }
 
@@ -433,6 +514,17 @@ impl Database {
                     title: gopt(x, "title"),
                     caption: gopt(x, "caption"),
                     keywords: g("keywords").map(json::str_array).unwrap_or_default(),
+                    faces: g("faces").and_then(|v| v.as_arr()).map(|arr| {
+                        arr.iter().filter_map(|f| {
+                            let name = f.get("name").and_then(|v| v.as_str())?.to_string();
+                            let box_ = f.get("box").and_then(|b| b.as_arr()).and_then(|a| {
+                                if a.len() == 4 {
+                                    Some([a[0].as_u64()? as u32, a[1].as_u64()? as u32, a[2].as_u64()? as u32, a[3].as_u64()? as u32])
+                                } else { None }
+                            });
+                            Some(Face { name, box_ })
+                        }).collect()
+                    }).unwrap_or_default(),
                     rating: gi(x, "rating") as u32,
                     camera_make: gopt(x, "cameraMake"),
                     camera_model: gopt(x, "cameraModel"),
@@ -513,6 +605,15 @@ impl Database {
                 });
             }
         }
+        if let Some(arr) = root.get("persons").and_then(|v| v.as_arr()) {
+            for x in arr {
+                self.persons.push(PersonEntry {
+                    id: gu(x, "id"),
+                    name: gs(x, "name"),
+                    is_favourite: x.get("isFavourite").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+            }
+        }
     }
 
     /// Serialize the whole database into PiGallery 2 style SQLite tables.
@@ -526,7 +627,7 @@ impl Database {
             "metadataCameraDataLens", "metadataCameraDataISO", "metadataCameraDataFStop",
             "metadataCameraDataExposure", "metadataCameraDataFocalLength",
             "metadataPositionDataGPSDataLatitude", "metadataPositionDataGPSDataLongitude",
-            "metadataDuration", "metadataBitRate", "mtime",
+            "metadataDuration", "metadataBitRate", "metadataFaces", "mtime",
         ]);
         for m in &self.media {
             let (lat, lon) = m.gps.unwrap_or((0.0, 0.0));
@@ -555,7 +656,29 @@ impl Database {
                 if m.gps.is_some() { Cell::Real(lon) } else { Cell::Null },
                 Cell::Real(m.duration),
                 c_i64_opt(m.bit_rate.map(|v| v as i64)),
+                if m.faces.is_empty() {
+                    Cell::Null
+                } else {
+                    Cell::Text(json::stringify(&Value::Arr(m.faces.iter().map(|f| {
+                        let mut fo = Value::obj();
+                        fo.set("name", Value::Str(f.name.clone()));
+                        match f.box_ {
+                            Some(b) => fo.set("box", Value::Arr(b.iter().map(|v| Value::from(*v as i64)).collect())),
+                            None => fo.set("box", Value::Null),
+                        }
+                        fo
+                    }).collect())))
+                },
                 Cell::Int(m.mtime),
+            ]);
+        }
+
+        let mut persons = Table::new("person", &["id", "name", "isFavourite"]);
+        for p in &self.persons {
+            persons.push(vec![
+                Cell::Int(p.id as i64),
+                c_str(&p.name),
+                Cell::Int(p.is_favourite as i64),
             ]);
         }
 
@@ -636,7 +759,7 @@ impl Database {
         meta.push(vec![c_str("indexedAt"), Cell::Int(self.indexed_at)]);
         meta.push(vec![c_str("schemaVersion"), Cell::Int(1)]);
 
-        vec![media, dirs, users, albums, sharings, metafiles, meta]
+        vec![media, dirs, users, albums, sharings, metafiles, persons, meta]
     }
 
     /// Load the database from SQLite tables written by `to_sqlite_tables`.
@@ -703,7 +826,8 @@ impl Database {
                     gps: match (lat, lon) { (Some(a), Some(b)) => Some((a, b)), _ => None },
                     duration: match g(22) { Cell::Real(f) => *f, Cell::Int(i) => *i as f64, _ => 0.0 },
                     bit_rate: c_opt_i64(g(23)).map(|v| v.max(0) as u64),
-                    mtime: i_cell(g(24)),
+                    faces: parse_faces(&s_cell(g(24))),
+                    mtime: i_cell(g(25)),
                 });
             }
         }
@@ -761,6 +885,16 @@ impl Database {
                 });
             }
         }
+        if let Some(t) = tables.get("person") {
+            for r in &t.rows {
+                let g = |i: usize| r.get(i).unwrap_or(&Cell::Null);
+                self.persons.push(PersonEntry {
+                    id: i_cell(g(0)).max(0) as u64,
+                    name: s_cell(g(1)),
+                    is_favourite: i_cell(g(2)) != 0,
+                });
+            }
+        }
         // Safety net: keep next_id above every loaded id.
         let max_id = self.media.iter().map(|m| m.id)
             .chain(self.dirs.iter().map(|d| d.id))
@@ -768,6 +902,7 @@ impl Database {
             .chain(self.users.iter().map(|u| u.id))
             .chain(self.albums.iter().map(|a| a.id))
             .chain(self.sharings.iter().map(|s| s.id))
+            .chain(self.persons.iter().map(|p| p.id))
             .max().unwrap_or(0);
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
@@ -856,6 +991,21 @@ fn parse_keywords(s: &str) -> Vec<String> {
     }
     s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
 }
+fn parse_faces(s: &str) -> Vec<Face> {
+    if !s.starts_with('[') { return Vec::new(); }
+    if let Ok(Value::Arr(a)) = json::parse(s) {
+        return a.iter().filter_map(|f| {
+            let name = f.get("name").and_then(|v| v.as_str())?.to_string();
+            let box_ = f.get("box").and_then(|b| b.as_arr()).and_then(|arr| {
+                if arr.len() == 4 {
+                    Some([arr[0].as_u64()? as u32, arr[1].as_u64()? as u32, arr[2].as_u64()? as u32, arr[3].as_u64()? as u32])
+                } else { None }
+            });
+            Some(Face { name, box_ })
+        }).collect();
+    }
+    Vec::new()
+}
 fn parse_id_array(s: &str) -> Vec<u64> {
     if s.starts_with('[') {
         if let Ok(Value::Arr(a)) = json::parse(s) {
@@ -941,7 +1091,7 @@ mod tests {
             keywords: vec!["beach".into()], rating: 4,
             camera_make: Some("Canon".into()), camera_model: Some("EOS R6".into()), lens: None,
             iso: Some(100), f_stop: Some(2.8), exposure: Some(0.01), focal_length: Some(35.0),
-            gps: Some((30.5, 104.0)), duration: 0.0, bit_rate: None, mtime: 0,
+            gps: Some((30.5, 104.0)), duration: 0.0, bit_rate: None, mtime: 0, faces: Vec::new(),
         };
         db.media.push(m);
         let s = json::stringify(&db.to_json());
@@ -974,6 +1124,7 @@ mod tests {
             camera_make: Some("Canon".into()), camera_model: Some("EOS R6".into()), lens: Some("50mm".into()),
             iso: Some(100), f_stop: Some(2.8), exposure: Some(0.01), focal_length: Some(35.0),
             gps: Some((30.5, 104.0)), duration: 0.0, bit_rate: None, mtime: 1718454000,
+            faces: Vec::new(),
         };
         let media_id = m.id;
         db.media.push(m);

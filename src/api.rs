@@ -2,11 +2,11 @@
 
 use crate::auth::{self, Session, ADMIN, GUEST, LIMITED_GUEST, USER};
 use crate::config::Config;
-use crate::db::{AlbumEntry, Database, DirEntry, MediaEntry, SharingEntry, UserEntry};
+use crate::db::{AlbumEntry, Database, DirEntry, Face, MediaEntry, SharingEntry, UserEntry};
 use crate::http::{self, Request, Response};
+use crate::image;
 use crate::json::{self, Value};
-use crate::media;
-use crate::pack;
+use crate::{crypto, media, pack};
 use crate::search::{self, Query};
 use std::fs;
 use std::path::PathBuf;
@@ -219,6 +219,7 @@ fn d_to_fake_media(d: &DirEntry) -> MediaEntry {
         creation_date_offset: None, title: None, caption: None, keywords: Vec::new(), rating: 0,
         camera_make: None, camera_model: None, lens: None, iso: None, f_stop: None,
         exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+        faces: Vec::new(),
     }
 }
 
@@ -372,9 +373,10 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
         return handle_sharing(state, &mut db, req, tail);
     }
 
-    // Person / faces (no face-region detection in the Rust indexer yet)
-    if method == "GET" && (rest == "person" || rest.starts_with("person/")) {
-        return ok(Value::Arr(Vec::new()));
+    // Person / faces (official PersonRouter, Faces.readAccessMinRole = User)
+    if rest == "person" || rest.starts_with("person/") {
+        if let Some(resp) = need_role(cfg, &session, USER) { return resp; }
+        return handle_person(cfg, &mut db, req, &rest["person".len()..].trim_start_matches('/'));
     }
 
     // Admin endpoints
@@ -436,9 +438,117 @@ fn login(state: &Arc<AppState>, req: &Request) -> Response {
     ok(session.to_dto()).with_cookie(&auth::cookie_for(&state.cfg, &session))
 }
 
-fn handle_users(_cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> Response {
+/// Official PersonRouter endpoints (Faces feature).
+/// GET /person              -> PersonDTO[] with projection-free cache count
+/// POST /person/:name       -> update isFavourite, returns the PersonDTO
+/// GET /person/:name/thumbnail -> square JPEG cut from the face region
+fn handle_person(cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> Response {
     let method = req.method.as_str();
-    if method == "GET" && rest == "user/list" {
+    let name = http::url_decode(rest.split('/').next().unwrap_or(""));
+
+    if rest.is_empty() {
+        if method != "GET" { return fail(404, "Not found"); }
+        let mut arr = Vec::new();
+        for p in &db.persons {
+            let mut count = 0usize;
+            let mut has_box = false;
+            for m in &db.media {
+                if m.faces.iter().any(|f| f.name == p.name) {
+                    count += 1;
+                    if !m.is_video && m.faces.iter().any(|f| f.name == p.name && f.box_.is_some()) {
+                        has_box = true;
+                    }
+                }
+            }
+            let mut o = Value::obj();
+            o.set("id", Value::from(p.id as i64));
+            o.set("name", Value::Str(p.name.clone()));
+            o.set("isFavourite", Value::Bool(p.is_favourite));
+            if !has_box {
+                o.set("noThumbnail", Value::Bool(true));
+            }
+            let mut cache = Value::obj();
+            cache.set("count", Value::from(count as i64));
+            o.set("cache", cache);
+            arr.push(o);
+        }
+        return ok(Value::Arr(arr));
+    }
+
+    if rest.ends_with("/thumbnail") {
+        if method != "GET" { return fail(404, "Not found"); }
+        if name.is_empty() { return fail(1, "Person not found"); }
+        let cache_path = {
+            let h = crypto::hex(&crypto::sha256(name.as_bytes()));
+            cfg.temp_folder().join("persons").join(format!("{}.jpg", &h[..16]))
+        };
+        if let Ok(data) = fs::read(&cache_path) {
+            return Response::bytes(200, "image/jpeg", data).with_cache("private, max-age=86400");
+        }
+        // First photo carrying a face box for this person.
+        let mut found: Option<(PathBuf, [u32; 4])> = None;
+        for m in &db.media {
+            if let Some(f) = m.faces.iter().find(|f| f.name == name && f.box_.is_some()) {
+                if let Some(p) = http::safe_join(&cfg.media_folder(), &m.full_rel()) {
+                    found = Some((p, f.box_.unwrap()));
+                    break;
+                }
+            }
+        }
+        let (src, box_px) = match found {
+            Some(v) => v,
+            None => return fail(32, "No face thumbnail available"),
+        };
+        let data = match fs::read(&src) {
+            Ok(d) => d,
+            Err(_) => return fail(52, "Media not found"),
+        };
+        let quality = cfg.num("Media.Photo.quality", 80.0) as u8;
+        let size = cfg.icon_size().max(250);
+        match image::face_thumbnail(&data, box_px, size as u32, quality) {
+            Some(jpg) => {
+                if let Some(parent) = cache_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&cache_path, &jpg);
+                Response::bytes(200, "image/jpeg", jpg).with_cache("private, max-age=86400")
+            }
+            None => fail(32, "Thumbnail generation failed"),
+        }
+    } else if !name.is_empty() && method == "POST" {
+        // updatePerson: only isFavourite can change (write access = star right)
+        let body = req.json_body().unwrap_or_else(Value::obj);
+        let fav = match body.get("isFavourite").and_then(|v| v.as_bool()) {
+            Some(b) => b,
+            None => return fail(1, "isFavourite is needed"),
+        };
+        let person = match db.persons.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                p.is_favourite = fav;
+                p.clone()
+            }
+            None => return fail(63, "Person not found"),
+        };
+        ok(person_dto(db, &person))
+    } else {
+        fail(404, "Not found")
+    }
+}
+
+fn person_dto(db: &Database, p: &crate::db::PersonEntry) -> Value {
+    let count = db.media.iter().filter(|m| m.faces.iter().any(|f| f.name == p.name)).count();
+    let mut o = Value::obj();
+    o.set("id", Value::from(p.id as i64));
+    o.set("name", Value::Str(p.name.clone()));
+    o.set("isFavourite", Value::Bool(p.is_favourite));
+    let mut cache = Value::obj();
+    cache.set("count", Value::from(count as i64));
+    o.set("cache", cache);
+    o
+}
+
+fn handle_users(_cfg: &Config, db: &mut Database, req: &Request, rest: &str) -> Response {
+    let method = req.method.as_str();    if method == "GET" && rest == "user/list" {
         let arr: Vec<Value> = db.users.iter().map(|u| u.to_dto()).collect();
         return ok(Value::Arr(arr));
     }
@@ -1396,5 +1506,74 @@ mod tests {
         let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let next = jobs.next_run.get("due-index").copied().unwrap_or(0);
         assert!(next > crate::db::now_ms());
+    }
+
+    #[test]
+    fn persons_list_favourite_and_search() {
+        let (state, _dir) = app();
+        let (sess, cookie) = admin_session(&state);
+        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+        let id1 = db.alloc_id();
+        db.media.push(MediaEntry {
+            id: id1, name: "p1.jpg".into(), directory: String::new(), is_video: false,
+            width: 800, height: 600, file_size: 10, creation_date: 0, creation_date_offset: None,
+            title: None, caption: None, keywords: vec![], rating: 0,
+            camera_make: None, camera_model: None, lens: None, iso: None, f_stop: None,
+            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+            faces: vec![Face { name: "Alice".into(), box_: Some([10, 20, 100, 100]) },
+                        Face { name: "Bob".into(), box_: None }],
+        });
+        let id2 = db.alloc_id();
+        db.media.push(MediaEntry {
+            id: id2, name: "p2.jpg".into(), directory: String::new(), is_video: false,
+            width: 800, height: 600, file_size: 10, creation_date: 0, creation_date_offset: None,
+            title: None, caption: None, keywords: vec![], rating: 0,
+            camera_make: None, camera_model: None, lens: None, iso: None, f_stop: None,
+            exposure: None, focal_length: None, gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+            faces: vec![Face { name: "Bob".into(), box_: None }],
+        });
+        db.rebuild_persons();
+        assert_eq!(db.persons.len(), 2, "Alice + Bob registered");
+        let alice_id = db.persons.iter().find(|p| p.name == "Alice").unwrap().id;
+
+        // GET /person: DTOs with cache counts; Alice has a box so no noThumbnail
+        let r = handle_person(&state.cfg, &mut db, &req("GET", "/pgapi/person", &cookie, &Value::obj()), "");
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        let arr = res.as_arr().unwrap().clone();
+        assert_eq!(arr.len(), 2);
+        let alice = arr.iter().find(|p| p.get("name").and_then(|v| v.as_str()) == Some("Alice")).unwrap();
+        assert_eq!(alice.get("cache").and_then(|c| c.get("count")).and_then(|v| v.as_i64()), Some(1));
+        assert!(alice.get("noThumbnail").is_none());
+        let bob = arr.iter().find(|p| p.get("name").and_then(|v| v.as_str()) == Some("Bob")).unwrap();
+        assert_eq!(bob.get("noThumbnail").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(bob.get("cache").and_then(|c| c.get("count")).and_then(|v| v.as_i64()), Some(2));
+
+        // POST /person/Alice {isFavourite:true}
+        let body = json::parse(r#"{"isFavourite":true}"#).unwrap();
+        let r = handle_person(&state.cfg, &mut db, &req("POST", "/pgapi/person/Alice", &cookie, &body), "Alice");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        assert_eq!(res.get("isFavourite").and_then(|v| v.as_bool()), Some(true));
+        assert!(db.person_by_name("Alice").unwrap().is_favourite);
+
+        // rebuild keeps the favourite flag
+        db.rebuild_persons();
+        assert!(db.person_by_name("Alice").unwrap().is_favourite);
+        assert_eq!(db.persons.iter().find(|p| p.id == alice_id).map(|p| p.name.clone()),
+                   Some("Alice".to_string()));
+
+        // person search query (type 105) matches face names
+        let q = Query::from_json(&json::parse(r#"{"type":105,"value":"bob"}"#).unwrap()).unwrap();
+        assert_eq!(db.media.iter().filter(|m| q.matches(m, &db)).count(), 2);
+
+        // keyword search no longer hits person-only keyword "Alice" via keyword field,
+        // but any_text still finds it
+        let kw = Query::from_json(&json::parse(r#"{"type":104,"value":"Alice"}"#).unwrap()).unwrap();
+        assert_eq!(db.media.iter().filter(|m| kw.matches(m, &db)).count(), 0);
+
+        // unknown person update -> error
+        let r = handle_person(&state.cfg, &mut db, &req("POST", "/pgapi/person/Ghost", &cookie, &body), "Ghost");
+        assert_eq!(r.status, 400);
     }
 }

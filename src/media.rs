@@ -256,7 +256,7 @@ mod tests {
                 caption: None, keywords: Vec::new(), rating: 0,
                 camera_make: None, camera_model: None, lens: None,
                 iso: None, f_stop: None, exposure: None, focal_length: None,
-                gps: None, duration: 0.0, bit_rate: None, mtime: 0,
+                gps: None, duration: 0.0, bit_rate: None, mtime: 0, faces: Vec::new(),
             };
             let (bytes, mime) = thumbnail(&cfg, &m, 320).expect("thumbnail for ");
             if name == "test.gif" {
@@ -289,7 +289,7 @@ mod tests {
             caption: None, keywords: Vec::new(), rating: 0,
             camera_make: None, camera_model: None, lens: None,
             iso: None, f_stop: None, exposure: None, focal_length: None,
-            gps: None, duration: 3.0, bit_rate: None, mtime: 0,
+            gps: None, duration: 3.0, bit_rate: None, mtime: 0, faces: Vec::new(),
         };
         let (bytes, _) = thumbnail(&cfg2, &m, 320).unwrap();
         assert_eq!(image::jpeg_size(&bytes), Some((320, 240)));

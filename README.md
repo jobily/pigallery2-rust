@@ -32,8 +32,8 @@ rustc --edition 2021 -O -C strip=symbols src/main.rs -o pigallery2-rust
 交叉编译（盒子版本）：
 
 ```sh
-TARGET=aarch64-unknown-linux-musl OUT=dist/pigallery2_rust_aarch64 sh build.sh
-TARGET=armv7-unknown-linux-musleabihf OUT=dist/pigallery2_rust_armv7 sh build.sh
+TARGET=aarch64-unknown-linux-musl OUT=dist/pigallery2_rust_linux_aarch64 sh build.sh
+TARGET=armv7-unknown-linux-musleabihf OUT=dist/pigallery2_rust_linux_armv7 sh build.sh
 ```
 
 需要先 `rustup target add <target>`；musl 目标用 `rust-lld` 静态链接，无需目标机 libc。
@@ -45,15 +45,15 @@ TARGET=armv7-unknown-linux-musleabihf OUT=dist/pigallery2_rust_armv7 sh build.sh
 1. 编译并运行全部单元测试（`rustc --test`）；
 2. 校验内嵌前端 JS 语法（`node --check`）；
 3. 交叉编译 7 个产物（含 Windows ARM64）（按 CPU 架构区分）并发布 GitHub Release：
-   - `pigallery2_rust_armv7` — 玩客云 wanos（S805 / armv7l）
-   - `pigallery2_rust_aarch64` — 64 位 ARM 盒子通用：比特米盒 HiNAS（S905X）与我家云 L1 Pro（RK3328）共用同一产物
+   - `pigallery2_rust_linux_armv7` — 玩客云 wanos（S805 / armv7l）
+   - `pigallery2_rust_linux_aarch64` — 64 位 ARM 盒子通用：比特米盒 HiNAS（S905X）与我家云 L1 Pro（RK3328）共用同一产物
    - `pigallery2_rust_windows_x64.exe` — Windows 10/11 x64
    - `pigallery2_rust_linux_x86` — Linux 32 位 x86
    - `pigallery2_rust_linux_x86_64` — 通用 Linux 64 位 x86_64（含飞牛 OS fnOS，与 fnos 产物合并）
    - `pigallery2_rust_windows_arm64.exe` — Windows on ARM（aarch64）
    - `pigallery2_rust_windows_x86.exe` — Windows 32 位 x86
 
-版本号由仓库根目录的 `VERSION` 文件驱动（当前 `1.4`）；每次功能更新递增，Release tag 为 `v1.4`、`v1.5`、… 依此类推。
+版本号由仓库根目录的 `VERSION` 文件驱动（当前 `1.5`）；每次功能更新递增，Release tag 为 `v1.5`、`v1.6`、… 依此类推。
 
 到 [Releases](https://github.com/jobily/pigallery2-rust/releases) 下载对应平台的单个文件即可，无需安装任何依赖。
 
