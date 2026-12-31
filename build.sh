@@ -30,7 +30,7 @@ fi
 # Required rustup targets for the three boxes:
 #   rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
 # Windows:
-#   rustup target add x86_64-pc-windows-msvc
+#   rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc i686-unknown-linux-musl x86_64-unknown-linux-musl
 #
 # Run unit tests:
 #   rustc --edition 2021 --test src/main.rs -o pigallery2-rust_tests && ./pigallery2-rust_tests
