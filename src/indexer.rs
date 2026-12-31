@@ -321,16 +321,26 @@ fn build_media(
         bit_rate: None,
         mtime,
     };
-    // Read header for size + EXIF (256 KB also covers XMP packets with many
-    // face regions, which can exceed the old 64 KB window on large photos)
+    // Read header for size + EXIF (64 KB covers APP1/EXIF and SOF for typical
+    // photos). XMP packets with many face regions can exceed that window, so
+    // keep reading (up to 256 KB) only when a MWG region list is truncated.
     let mut head = Vec::new();
     if let Ok(mut f) = fs::File::open(path) {
         use std::io::Read;
-        let mut buf = [0u8; 262144];
+        let mut buf = [0u8; 65536];
         match f.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => head.extend_from_slice(&buf[..n]),
             Err(_) => {}
+        }
+        let has_regions = head.windows(14).any(|w| w == b"mwg-rs:Regions");
+        let regions_closed = head.windows(21).any(|w| w == b"</mwg-rs:RegionList>");
+        if has_regions && !regions_closed {
+            let mut rest = Vec::new();
+            match f.take(196608).read_to_end(&mut rest) {
+                Ok(_) => head.extend_from_slice(&rest),
+                Err(_) => {}
+            }
         }
     }
     let meta = image::read_meta(&head, name);
