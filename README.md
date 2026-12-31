@@ -53,7 +53,7 @@ TARGET=armv7-unknown-linux-musleabihf OUT=dist/pigallery2_rust_linux_armv7 sh bu
    - `pigallery2_rust_windows_arm64.exe` — Windows on ARM（aarch64）
    - `pigallery2_rust_windows_x86.exe` — Windows 32 位 x86
 
-版本号由仓库根目录的 `VERSION` 文件驱动（当前 `1.6`）；每次功能更新递增，Release tag 为 `v1.6`、`v1.7`、… 依此类推。
+版本号由仓库根目录的 `VERSION` 文件驱动（当前 `1.7`）；每次功能更新递增，Release tag 为 `v1.7`、`v1.7`、… 依此类推。
 
 到 [Releases](https://github.com/jobily/pigallery2-rust/releases) 下载对应平台的单个文件即可，无需安装任何依赖。
 
