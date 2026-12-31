@@ -255,6 +255,12 @@ pub fn handle(state: &Arc<AppState>, req: &Request, api_path: &str) -> Response 
         return handle_sharing(state, &mut db, req, &rest["share/".len()..]);
     }
 
+    // Public sharing key validity check (no auth): GET /share/:key/publicInfo
+    if method == "GET" && rest.starts_with("share/") && rest.ends_with("/publicInfo") {
+        if !cfg.sharing_enabled() { return fail(3, "Sharing disabled"); }
+        return sharing_public_info(cfg, &db, req, &rest["share/".len()..]);
+    }
+
     // Authorize
     if let Some(resp) = need_role(cfg, &session, LIMITED_GUEST) {
         return resp;
@@ -552,34 +558,63 @@ fn split_media_suffix(rest: &str) -> Option<(&str, Option<&str>)> {
 
 fn handle_albums(cfg: &Config, db: &mut Database, session: &Session, req: &Request, rest: &str) -> Response {
     let method = req.method.as_str();
-    if method == "GET" && rest == "albums" {
+    // GET /albums: list manual albums + saved search albums (PiGallery 2 AlbumManager.getAll).
+    if method == "GET" && (rest == "albums" || rest == "albums/") {
         if let Some(resp) = need_role(cfg, session, USER) { return resp; }
-        let arr: Vec<Value> = db.albums.iter().map(|a| album_dto(db, a)).collect();
+        let arr: Vec<Value> = db.albums.iter().map(|a| match &a.query {
+            Some(q) => saved_search_dto(db, a, q),
+            None => album_dto(db, a),
+        }).collect();
         return ok(Value::Arr(arr));
+    }
+    // PUT /albums/saved-searches: create a saved search (AlbumMWs.createSavedSearch).
+    if method == "PUT" && (rest == "albums/saved-searches" || rest == "albums/saved-searches/") {
+        if let Some(resp) = need_role(cfg, session, USER) { return resp; }
+        let body = req.json_body().unwrap_or_else(Value::obj);
+        let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let query = body.get("searchQuery").cloned();
+        if name.is_empty() || query.is_none() {
+            return fail(20, "name or searchQuery field is missing");
+        }
+        let q = query.unwrap();
+        if search::Query::from_json(&q).is_none() {
+            return fail(20, "Invalid saved search, search query is not valid");
+        }
+        let id = db.alloc_id();
+        db.albums.push(AlbumEntry {
+            id, name, media: Vec::new(), cover: None,
+            created: crate::db::now_ms(), query: Some(q), locked: false,
+        });
+        let _ = db.save();
+        return ok(Value::Str("ok".into()));
     }
     if method == "POST" && (rest == "albums" || rest == "albums/") {
         if let Some(resp) = need_role(cfg, session, cfg.num("Album.writeAccessMinRole", ADMIN as f64) as i64) { return resp; }
         let body = req.json_body().unwrap_or_else(Value::obj);
         let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("New Album");
         let id = db.alloc_id();
-        db.albums.push(AlbumEntry { id, name: name.to_string(), media: Vec::new(), cover: None, created: crate::db::now_ms() });
+        db.albums.push(AlbumEntry { id, name: name.to_string(), media: Vec::new(), cover: None, created: crate::db::now_ms(), query: None, locked: false });
         let _ = db.save();
         return ok(Value::from(id as i64));
     }
+    // DELETE /albums/:id: delete album or saved search (locked ones are protected).
     if method == "DELETE" && rest.starts_with("albums/") {
         if let Some(resp) = need_role(cfg, session, cfg.num("Album.writeAccessMinRole", ADMIN as f64) as i64) { return resp; }
         if let Ok(id) = rest["albums/".len()..].parse::<u64>() {
+            let existing = db.albums.iter().find(|a| a.id == id);
+            if let Some(a) = existing {
+                if a.locked {
+                    return fail(30, &format!("Could not delete album, id: {}. Album is locked.", id));
+                }
+            }
+            let before = db.albums.len();
             db.albums.retain(|a| a.id != id);
+            if db.albums.len() == before {
+                return fail(30, &format!("Could not delete album, id: {}. Album id is not found.", id));
+            }
             let _ = db.save();
-            return ok(Value::Null);
+            return ok(Value::Str("ok".into()));
         }
-    }
-    if method == "GET" && rest == "albums/saved-searches" {
-        return ok(Value::Arr(Vec::new()));
-    }
-    if method == "PUT" && rest == "albums/saved-searches" {
-        if let Some(resp) = need_role(cfg, session, USER) { return resp; }
-        return ok(Value::Null);
     }
     fail(404, "Not found")
 }
@@ -596,80 +631,292 @@ fn album_dto(db: &Database, a: &AlbumEntry) -> Value {
     o
 }
 
+/// GET /share/:key/publicInfo — public (no auth): key validity + password hint.
+pub fn sharing_public_info(cfg: &Config, db: &Database, req: &Request, tail: &str) -> Response {
+    let _ = cfg;
+    let key = tail.strip_suffix("/publicInfo").unwrap_or(tail);
+    if key.is_empty() { return fail(50, "sharingKey is missing"); }
+    match db.sharing_by_key(key).filter(|s| s.valid_until.map_or(true, |v| v > crate::db::now_ms())) {
+        Some(sh) => {
+            let mut o = Value::obj();
+            o.set("sharingKey", Value::Str(key.to_string()));
+            o.set("passwordProtected", Value::Bool(sh.password_hash.is_some()));
+            ok(o)
+        }
+        None => fail(12, "Sharing not found"),
+    }
+}
+
+fn share_session_user_dto(cfg: &Config, sess: &Session) -> Value {
+    let mut u = sess.to_dto();
+    u.set("usedSharingKey", sess.sharing_key.clone().map(Value::Str).unwrap_or(Value::Null));
+    u.set("preventDownload", Value::Bool(sess.prevent_download));
+    u.set("projectionKey", Value::Str(match &sess.sharing_key {
+        Some(k) => format!("sk_{}", k),
+        None => format!("u{}", sess.user_id),
+    }));
+    let _ = cfg;
+    u
+}
+
 fn handle_sharing(state: &Arc<AppState>, db: &mut Database, req: &Request, rest: &str) -> Response {
     let cfg = &state.cfg;
     let method = req.method.as_str();
+    let sess = auth::session_from_request(cfg, db, req)
+        .unwrap_or_else(|| auth::anonymous_session(cfg, db));
+
+    // GET /share/listAll (Admin) and GET /share/list/:searchQueryDTO
     if method == "GET" && (rest == "listAll" || rest.starts_with("list/")) {
-        let sess = auth::session_from_request(cfg, db, req)
-            .unwrap_or_else(|| auth::anonymous_session(cfg, db));
         if let Some(resp) = need_role(cfg, &sess, USER) { return resp; }
-        let arr: Vec<Value> = db.sharings.iter().map(|s| sharing_dto(s)).collect();
+        let admin = sess.role >= ADMIN;
+        let arr: Vec<Value> = db.sharings.iter()
+            .filter(|s| admin || s.creator_id == sess.user_id)
+            .map(|s| sharing_dto(s)).collect();
         return ok(Value::Arr(arr));
     }
-    if (method == "POST" || method == "PUT") && (rest.is_empty() || rest.starts_with('{')) {
-        let sess = auth::session_from_request(cfg, db, req)
-            .unwrap_or_else(|| auth::anonymous_session(cfg, db));
+
+    // POST /share/login: sharing session login (AuthenticationMWs.shareLogin).
+    if method == "POST" && (rest == "login" || rest == "login/") {
+        let key = req.q("sk").map(|s| s.to_string())
+            .or_else(|| req.q("sharingKey").map(|s| s.to_string()));
+        let key = match key {
+            Some(k) if !k.is_empty() => k,
+            _ => return fail(50, "no sharing key provided"),
+        };
+        let body = req.json_body().unwrap_or_else(Value::obj);
+        let pass = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let sh = match db.sharing_by_key(&key) {
+            Some(s) if s.valid_until.map_or(true, |v| v > crate::db::now_ms()) => s.clone(),
+            _ => return fail(5, "Sharing not found or wrong password"),
+        };
+        let allowed = match &sh.password_hash {
+            Some(hash) => auth::verify_password(&UserEntry {
+                id: 0, name: "".into(), role: LIMITED_GUEST,
+                password_hash: hash.clone(), oidc_subject: None,
+            }, pass),
+            None => true,
+        };
+        if !allowed { return fail(5, "Sharing not found or wrong password"); }
+        let sess = Session {
+            user_id: 0, name: "Guest".into(), role: LIMITED_GUEST,
+            sharing_key: Some(key), prevent_download: sh.prevent_download,
+            exp: crate::db::now_ms() + cfg.session_timeout_ms() as i64,
+        };
+        return ok(share_session_user_dto(cfg, &sess))
+            .with_cookie(&auth::cookie_for(cfg, &sess));
+    }
+
+    // POST /share/{*directory}: createSharing (SharingMWs.createSharing).
+    if method == "POST" {
         if let Some(resp) = need_role(cfg, &sess, USER) { return resp; }
         let body = req.json_body().unwrap_or_else(Value::obj);
-        let query = body.get("query").cloned().unwrap_or_else(Value::obj);
-        let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
-        let id = db.alloc_id();
-        let key = crate::db::random_key(cfg.num("Sharing.sharingKeyLength", 8.0) as usize);
+        let cs = match body.get("createSharing") {
+            Some(cs) => cs.clone(),
+            None => {
+                // Legacy stub protocol: {query, password}
+                let mut legacy = Value::obj();
+                legacy.set("password", body.get("password").cloned().unwrap_or(Value::Null));
+                legacy.set("searchQuery", body.get("query").cloned().unwrap_or(Value::Null));
+                legacy
+            }
+        };
+        let password = cs.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        if cfg.sharing_password_required() && password.is_empty() {
+            return fail(50, "Password is required.");
+        }
+        let search_query = match cs.get("searchQuery") {
+            Some(v) if v.is_null() == false => Some(v.clone()),
+            _ => None,
+        };
+        let mut directory_query = match cs.get("directoryQuery") {
+            Some(v) if v.is_null() == false => Some(v.clone()),
+            _ => None,
+        };
+        if search_query.is_none() && directory_query.is_none() {
+            // Legacy directory sharing: exact-match directory allow-list.
+            let dir = http::url_decode(rest).trim_end_matches('/').to_string();
+            let mut dq = Value::obj();
+            dq.set("type", Value::from(1i64));
+            dq.set("value", Value::Str(dir));
+            dq.set("matchType", Value::from(1i64));
+            dq.set("negate", Value::Bool(false));
+            directory_query = Some(dq);
+        }
+        if cs.get("defaultDirectoryView").map_or(false, |v| !v.is_null())
+            && cs.get("defaultSearchView").map_or(false, |v| !v.is_null()) {
+            return fail(50, "defaultDirectoryView and defaultSearchView cannot be set at the same time");
+        }
+        // Unique sharing key
+        let key_len = cfg.num("Sharing.sharingKeyLength", 8.0) as usize;
+        let mut key = crate::db::random_key(key_len);
+        while db.sharing_by_key(&key).is_some() {
+            key = crate::db::random_key(key_len);
+        }
+        let valid = cs.get("valid").and_then(|v| v.as_i64()).unwrap_or(-1);
         let sh = SharingEntry {
-            id, key: key.clone(), query,
+            id: db.alloc_id(),
+            key: key.clone(),
+            query: search_query.unwrap_or(Value::Null),
+            directory_query,
             password_hash: if password.is_empty() { None } else { Some(auth::hash_password(password)) },
-            valid_until: None, prevent_download: false, created: crate::db::now_ms(),
+            valid_until: if valid >= 0 { Some(crate::db::now_ms() + valid) } else { None },
+            prevent_download: cs.get("preventDownload").and_then(|v| v.as_bool()).unwrap_or(false),
+            default_search_view: cs.get("defaultSearchView").and_then(|v| if v.is_null() { None } else { Some(v.clone()) }),
+            default_directory_view: cs.get("defaultDirectoryView").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            creator_id: sess.user_id,
+            created: crate::db::now_ms(),
         };
         let dto = sharing_dto(&sh);
         db.sharings.push(sh);
         let _ = db.save();
         return ok(dto);
     }
+
+    // PUT /share/{*directory}: updateSharing (SharingMWs.updateSharing).
+    if method == "PUT" {
+        if let Some(resp) = need_role(cfg, &sess, USER) { return resp; }
+        let body = req.json_body().unwrap_or_else(Value::obj);
+        let us = match body.get("updateSharing") {
+            Some(v) => v.clone(),
+            None => return fail(50, "updateSharing filed is missing"),
+        };
+        let id = match us.get("id").and_then(|v| v.as_u64()) {
+            Some(id) => id,
+            None => return fail(31, "Invalid sharing, id is missing"),
+        };
+        let idx = match db.sharings.iter().position(|s| s.id == id) {
+            Some(i) => i,
+            None => return fail(12, "Sharing not found"),
+        };
+        if sess.role < ADMIN && db.sharings[idx].creator_id != sess.user_id {
+            return fail(3, "Not authorised");
+        }
+        let search_query = match us.get("searchQuery") {
+            Some(v) if v.is_null() == false => Some(v.clone()),
+            _ => None,
+        };
+        let mut directory_query = match us.get("directoryQuery") {
+            Some(v) if v.is_null() == false => Some(v.clone()),
+            _ => None,
+        };
+        if search_query.is_none() && directory_query.is_none() {
+            let dir = http::url_decode(rest).trim_end_matches('/').to_string();
+            let mut dq = Value::obj();
+            dq.set("type", Value::from(1i64));
+            dq.set("value", Value::Str(dir));
+            dq.set("matchType", Value::from(1i64));
+            dq.set("negate", Value::Bool(false));
+            directory_query = Some(dq);
+        }
+        if us.get("defaultDirectoryView").map_or(false, |v| !v.is_null())
+            && us.get("defaultSearchView").map_or(false, |v| !v.is_null()) {
+            return fail(50, "defaultDirectoryView and defaultSearchView cannot be set at the same time");
+        }
+        let valid = us.get("valid").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let sh = &mut db.sharings[idx];
+        sh.query = search_query.unwrap_or(Value::Null);
+        sh.directory_query = directory_query;
+        let password = us.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        if !password.is_empty() {
+            sh.password_hash = Some(auth::hash_password(password));
+        }
+        sh.valid_until = if valid >= 0 { Some(crate::db::now_ms() + valid) } else { None };
+        sh.prevent_download = us.get("preventDownload").and_then(|v| v.as_bool()).unwrap_or(false);
+        sh.default_search_view = us.get("defaultSearchView").and_then(|v| if v.is_null() { None } else { Some(v.clone()) });
+        sh.default_directory_view = us.get("defaultDirectoryView").and_then(|v| v.as_str()).map(|s| s.to_string());
+        sh.created = crate::db::now_ms();
+        let dto = sharing_dto(sh);
+        let _ = db.save();
+        return ok(dto);
+    }
+
+    // DELETE /share/:sharingKey (creator or admin).
     if method == "DELETE" {
-        if let Ok(id) = rest.parse::<u64>() {
-            let sess = auth::session_from_request(cfg, db, req)
-                .unwrap_or_else(|| auth::anonymous_session(cfg, db));
-            if let Some(resp) = need_role(cfg, &sess, USER) { return resp; }
-            db.sharings.retain(|s| s.id != id);
-            let _ = db.save();
-            return ok(Value::Null);
+        if let Some(resp) = need_role(cfg, &sess, USER) { return resp; }
+        let key = http::url_decode(rest);
+        let idx = match db.sharings.iter().position(|s| s.key == key) {
+            Some(i) => i,
+            None => return fail(12, "Sharing not found"),
+        };
+        if sess.role < ADMIN && db.sharings[idx].creator_id != sess.user_id {
+            return fail(3, "Can't delete sharing.");
         }
+        db.sharings.remove(idx);
+        let _ = db.save();
+        return ok(Value::Str("ok".into()));
     }
-    // Access sharing by key
-    if let Some(key) = rest.split('/').next().filter(|s| !s.is_empty()) {
-        if let Some(sh) = db.sharing_by_key(key) {
-            let body = req.json_body().unwrap_or_else(Value::obj);
-            let pass = body.get("password").and_then(|v| v.as_str())
-                .or_else(|| req.q("password")).unwrap_or("");
-            let allowed = match &sh.password_hash {
-                Some(hash) => auth::verify_password(&UserEntry {
-                    id: 0, name: "".into(), role: LIMITED_GUEST,
-                    password_hash: hash.clone(), oidc_subject: None,
-                }, pass),
-                None => true,
-            };
-            if !allowed { return fail(11, "Invalid sharing password"); }
-            let sess = Session {
-                user_id: 0, name: "guest".into(), role: LIMITED_GUEST,
-                sharing_key: Some(key.to_string()), prevent_download: sh.prevent_download,
-                exp: crate::db::now_ms() + cfg.session_timeout_ms() as i64,
-            };
-            let q = Query::from_json(&sh.query).unwrap_or(Query::All);
-            return ok(search_content(cfg, db, &q, sh.query.clone()))
-                .with_cookie(&auth::cookie_for(cfg, &sess));
-        }
-        return fail(12, "Sharing not found");
+
+    // GET /share/:key — sharing entity info (renderSharing), auth required.
+    let key = rest.split('/').next().unwrap_or("");
+    if !key.is_empty() && method == "GET" {
+        if let Some(resp) = need_role(cfg, &sess, LIMITED_GUEST) { return resp; }
+        return match db.sharing_by_key(key) {
+            Some(sh) => ok(sharing_dto(sh)),
+            None => fail(12, "Sharing not found"),
+        };
     }
+
     fail(404, "Not found")
+}
+
+fn saved_search_dto(db: &Database, a: &AlbumEntry, q: &Value) -> Value {
+    let mut o = Value::obj();
+    o.set("id", Value::from(a.id as i64));
+    o.set("name", Value::Str(a.name.clone()));
+    o.set("locked", Value::Bool(a.locked));
+    o.set("searchQuery", q.clone());
+    // Projected cache: itemCount / cover / oldest / youngest, computed from the search query.
+    let query = Query::from_json(q);
+    let matched: Vec<&MediaEntry> = match &query {
+        Some(query) => db.media.iter().filter(|m| query.matches(m, db)).collect(),
+        None => Vec::new(),
+    };
+    let mut cache = Value::obj();
+    cache.set("itemCount", Value::from(matched.len() as i64));
+    let mut oldest: Option<i64> = None;
+    let mut youngest: Option<i64> = None;
+    for m in &matched {
+        if oldest.map_or(true, |v| m.creation_date < v) { oldest = Some(m.creation_date); }
+        if youngest.map_or(true, |v| m.creation_date > v) { youngest = Some(m.creation_date); }
+    }
+    cache.set("oldestMedia", oldest.map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
+    cache.set("youngestMedia", youngest.map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
+    let cover = matched.iter()
+        .min_by_key(|m| m.creation_date)
+        .and_then(|m| db.media_by_id(m.id))
+        .map(|m| media_cover_dto(db, m));
+    cache.set("cover", cover.unwrap_or(Value::Null));
+    o.set("cache", cache);
+    o
+}
+
+fn media_cover_dto(db: &Database, m: &MediaEntry) -> Value {
+    let _ = db;
+    let mut c = Value::obj();
+    c.set("name", Value::Str(m.name.clone()));
+    let (cp, cn) = match m.directory.rsplit_once('/') {
+        Some((p, n)) => (p, n),
+        None => ("", m.directory.as_str()),
+    };
+    let mut cd = Value::obj();
+    cd.set("path", Value::Str(parent_path_dto(cp)));
+    cd.set("name", Value::Str(cn.to_string()));
+    c.set("directory", cd);
+    c
 }
 
 fn sharing_dto(s: &SharingEntry) -> Value {
     let mut o = Value::obj();
     o.set("id", Value::from(s.id as i64));
     o.set("sharingKey", Value::Str(s.key.clone()));
-    o.set("query", s.query.clone());
-    o.set("created", Value::from(s.created as i64));
+    o.set("searchQuery", s.query.clone());
+    o.set("directoryQuery", s.directory_query.clone().unwrap_or(Value::Null));
+    o.set("defaultSearchView", s.default_search_view.clone().unwrap_or(Value::Null));
+    o.set("defaultDirectoryView", s.default_directory_view.clone().map(Value::Str).unwrap_or(Value::Null));
+    o.set("expires", s.valid_until.map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
+    o.set("timeStamp", Value::from(s.created as i64));
     o.set("preventDownload", Value::Bool(s.prevent_download));
+    o.set("passwordProtected", Value::Bool(s.password_hash.is_some()));
     o
 }
 
@@ -775,3 +1022,188 @@ fn handle_upload(cfg: &Config, req: &Request) -> Response {
     ok(res)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn test_cfg() -> Config {
+        let root = crate::json::parse(r#"{
+            "Server": {"port": 0, "authenticationRequired": true, "sessionTimeout": 3600},
+            "Sharing": {"enabled": true, "passwordRequired": false, "sharingKeyLength": 8},
+            "Media": {"folder": "demo/tmp_api_test/media", "tempFolder": "demo/tmp_api_test/temp"},
+            "Database": {"dbFolder": "demo/tmp_api_test/db"},
+            "Album": {"enabled": true}
+        }"#).unwrap();
+        Config { root, path: PathBuf::new(), client: Value::Null, run_diagnostics: false, up_time: String::new() }
+    }
+
+    fn app() -> (Arc<AppState>, PathBuf) {
+        let cfg = test_cfg();
+        let db_dir = cfg.db_folder();
+        let _ = fs::remove_dir_all(&db_dir);
+        fs::create_dir_all(&db_dir).unwrap();
+        let mut db = Database::new(&db_dir);
+        db.users.push(UserEntry { id: 1, name: "admin".into(), role: ADMIN, password_hash: String::new(), oidc_subject: None });
+        (Arc::new(AppState { cfg, db: Mutex::new(db), frontend_dir: None }), db_dir)
+    }
+
+    fn admin_session(state: &AppState) -> (Session, String) {
+        let u = UserEntry { id: 1, name: "admin".into(), role: ADMIN, password_hash: String::new(), oidc_subject: None };
+        let sess = auth::session_for_user(&state.cfg, &u);
+        (sess.clone(), auth::cookie_for(&state.cfg, &sess))
+    }
+
+    fn req(method: &str, path: &str, cookie: &str, body: &Value) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            raw_path: path.into(),
+            query: Vec::new(),
+            headers: {
+                let mut h = std::collections::BTreeMap::new();
+                if !cookie.is_empty() { h.insert("cookie".into(), cookie.into()); }
+                h.insert("content-type".into(), "application/json".into());
+                h
+            },
+            body: json::stringify(body).into_bytes(),
+            peer: "127.0.0.1".into(),
+        }
+    }
+
+    fn result(v: &Value) -> Value {
+        v.get("result").cloned().unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn saved_search_crud() {
+        let (state, _dir) = app();
+        let (sess, cookie) = admin_session(&state);
+        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+        // PUT /albums/saved-searches
+        let body = json::parse(r#"{"name":"2026 photos","searchQuery":{"type":100,"value":"2026"}}"#).unwrap();
+        let r = handle_albums(&state.cfg, &mut db, &sess, &req("PUT", "/pgapi/albums/saved-searches", &cookie, &body), "albums/saved-searches");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let sid = db.albums.last().unwrap().id;
+
+        // GET /albums lists it with cache
+        let r = handle_albums(&state.cfg, &mut db, &sess, &req("GET", "/pgapi/albums", &cookie, &Value::obj()), "albums");
+        let parsed = json::parse(&String::from_utf8_lossy(&r.body)).unwrap();
+        let res = result(&parsed);
+        let arr = res.as_arr().unwrap().clone();
+        let ss = arr.iter().find(|a| a.get("searchQuery").is_some()).expect("saved search in list");
+        assert_eq!(ss.get("name").and_then(|v| v.as_str()), Some("2026 photos"));
+        assert_eq!(ss.get("locked").and_then(|v| v.as_bool()), Some(false));
+        assert!(ss.get("cache").and_then(|c| c.get("itemCount")).is_some());
+
+        // invalid query rejected
+        let bad = json::parse(r#"{"name":"bad","searchQuery":{"type":99999}}"#).unwrap();
+        let r = handle_albums(&state.cfg, &mut db, &sess, &req("PUT", "/pgapi/albums/saved-searches", &cookie, &bad), "albums/saved-searches");
+        assert_eq!(r.status, 400);
+
+        // DELETE /albums/:id
+        let r = handle_albums(&state.cfg, &mut db, &sess, &req("DELETE", &format!("/pgapi/albums/{}", sid), &cookie, &Value::obj()), &format!("albums/{}", sid));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(db.albums.iter().all(|a| a.id != sid));
+    }
+
+    #[test]
+    fn sharing_crud_and_login() {
+        let (state, _dir) = app();
+        let (sess, cookie) = admin_session(&state);
+        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+        // POST /share/2026 with createSharing
+        let body = json::parse(r#"{"createSharing":{"password":"pw123","valid":86400000,"searchQuery":{"type":100,"value":"2026"},"preventDownload":true}}"#).unwrap();
+        let r = handle_sharing(&state, &mut db, &req("POST", "/pgapi/share/2026", &cookie, &body), "2026");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        let key = res.get("sharingKey").and_then(|v| v.as_str()).expect("sharingKey").to_string();
+        assert_eq!(key.len(), 8);
+        assert_eq!(res.get("passwordProtected").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res.get("preventDownload").and_then(|v| v.as_bool()), Some(true));
+        assert!(res.get("expires").and_then(|v| v.as_i64()).unwrap_or(0) > crate::db::now_ms());
+
+        // publicInfo
+        let r = sharing_public_info(&state.cfg, &db, &req("GET", "/pgapi/share/x/publicInfo", "", &Value::obj()), "x/publicInfo");
+        assert_eq!(r.status, 401); // unknown key -> Sharing not found (code 12)
+        let r = sharing_public_info(&state.cfg, &db, &req("GET", "/pgapi/share/x/publicInfo", "", &Value::obj()), &format!("{}/publicInfo", key));
+        let pi = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        assert_eq!(pi.get("passwordProtected").and_then(|v| v.as_bool()), Some(true));
+
+        // PUT /share/2026 updateSharing
+        let id = db.sharings[0].id as i64;
+        let body = json::parse(&format!(r#"{{"updateSharing":{{"id":{},"valid":-1,"searchQuery":{{"type":100,"value":"2026"}},"preventDownload":false}}}}"#, id)).unwrap();
+        let r = handle_sharing(&state, &mut db, &req("PUT", "/pgapi/share/2026", &cookie, &body), "2026");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let res = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        assert_eq!(res.get("preventDownload").and_then(|v| v.as_bool()), Some(false));
+        assert!(db.sharings[0].valid_until.is_none());
+
+        // share login with password
+        let mut login_req = req("POST", "/pgapi/share/login", "", &json::parse(r#"{"password":"pw123"}"#).unwrap());
+        login_req.query.push(("sk".into(), key.clone()));
+        let r = handle_sharing(&state, &mut db, &login_req, "login");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let u = result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap());
+        assert_eq!(u.get("usedSharingKey").and_then(|v| v.as_str()), Some(key.as_str()));
+        let set_cookie = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.clone()).unwrap();
+        assert!(set_cookie.contains(auth::COOKIE_SESSION));
+        // wrong password
+        let mut bad_req = req("POST", "/pgapi/share/login", "", &json::parse(r#"{"password":"nope"}"#).unwrap());
+        bad_req.query.push(("sk".into(), key.clone()));
+        let r = handle_sharing(&state, &mut db, &bad_req, "login");
+        assert_ne!(r.status, 200);
+
+        // listAll (admin)
+        let r = handle_sharing(&state, &mut db, &req("GET", "/pgapi/share/listAll", &cookie, &Value::obj()), "listAll");
+        let parsed = json::parse(&String::from_utf8_lossy(&r.body)).unwrap();
+        let res = result(&parsed);
+        let arr = res.as_arr().unwrap().clone();
+        assert_eq!(arr.len(), 1);
+
+        // GET /share/:key
+        let r = handle_sharing(&state, &mut db, &req("GET", &format!("/pgapi/share/{}", key), &cookie, &Value::obj()), &key);
+        assert_eq!(result(&json::parse(&String::from_utf8_lossy(&r.body)).unwrap()).get("sharingKey").and_then(|v| v.as_str()), Some(key.as_str()));
+
+        // DELETE /share/:key
+        let r = handle_sharing(&state, &mut db, &req("DELETE", &format!("/pgapi/share/{}", key), &cookie, &Value::obj()), &key);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(db.sharings.is_empty());
+
+        let _ = fs::remove_dir_all("demo/tmp_api_test");
+    }
+
+    #[test]
+    fn sharing_db_roundtrip() {
+        let (state, _dir) = app();
+        let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.sharings.push(SharingEntry {
+            id: 7, key: "k12345678".into(), query: json::parse(r#"{"type":100,"value":"2026"}"#).unwrap(),
+            directory_query: Some(json::parse(r#"{"type":1,"value":"2026","matchType":1,"negate":false}"#).unwrap()),
+            password_hash: Some("$2a$10$hash".into()), valid_until: Some(1234567890),
+            prevent_download: true,
+            default_search_view: None, default_directory_view: Some("./2026".into()),
+            creator_id: 1, created: 42,
+        });
+        db.albums.push(AlbumEntry {
+            id: 8, name: "ss".into(), media: Vec::new(), cover: None, created: 42,
+            query: Some(json::parse(r#"{"type":100,"value":"x"}"#).unwrap()), locked: true,
+        });
+        let tables = db.to_sqlite_tables();
+        let mut map = std::collections::BTreeMap::new();
+        for t in tables { map.insert(t.name.clone(), t); }
+        let mut db2 = Database::new(&state.cfg.db_folder());
+        db2.from_sqlite_tables(&map);
+        let s = &db2.sharings[0];
+        assert_eq!(s.key, "k12345678");
+        assert!(s.directory_query.is_some());
+        assert_eq!(s.default_directory_view.as_deref(), Some("./2026"));
+        assert_eq!(s.creator_id, 1);
+        assert_eq!(s.valid_until, Some(1234567890));
+        let a = &db2.albums[0];
+        assert!(a.query.is_some() && a.locked);
+    }
+}

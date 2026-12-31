@@ -183,16 +183,27 @@ pub struct AlbumEntry {
     pub media: Vec<u64>,
     pub cover: Option<u64>,
     pub created: i64,
+    /// Saved search album: PiGallery 2 SearchQueryDTO. None = manual album.
+    pub query: Option<Value>,
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct SharingEntry {
     pub id: u64,
     pub key: String,
+    /// searchQuery: allow-list of photos (JSON SearchQueryDTO).
     pub query: Value,
+    /// directoryQuery: allow-list of directories (JSON DirectorySearch).
+    pub directory_query: Option<Value>,
+    /// Bcrypt hash of the sharing password (None = no password).
     pub password_hash: Option<String>,
+    /// Expires timestamp in ms (None = never).
     pub valid_until: Option<i64>,
     pub prevent_download: bool,
+    pub default_search_view: Option<Value>,
+    pub default_directory_view: Option<String>,
+    pub creator_id: u64,
     pub created: i64,
 }
 
@@ -364,6 +375,10 @@ impl Database {
             o.set("media", Value::Arr(a.media.iter().map(|v| Value::from(*v as i64)).collect()));
             o.set("cover", a.cover.map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
             o.set("created", Value::from(a.created as i64));
+            match &a.query {
+                Some(q) => { o.set("query", q.clone()); o.set("locked", Value::Bool(a.locked)); }
+                None => {}
+            }
             albums.push(o);
         }
         root.set("albums", albums);
@@ -373,9 +388,22 @@ impl Database {
             o.set("id", Value::from(s.id as i64));
             o.set("key", Value::Str(s.key.clone()));
             o.set("query", s.query.clone());
+            match &s.directory_query {
+                Some(q) => { o.set("directoryQuery", q.clone()); }
+                None => {}
+            }
             set_opt(&mut o, "passwordHash", &s.password_hash);
             o.set("validUntil", s.valid_until.map(|v| Value::from(v as i64)).unwrap_or(Value::Null));
             o.set("preventDownload", Value::Bool(s.prevent_download));
+            match &s.default_search_view {
+                Some(v) => { o.set("defaultSearchView", v.clone()); }
+                None => {}
+            }
+            match &s.default_directory_view {
+                Some(v) => { o.set("defaultDirectoryView", Value::Str(v.clone())); }
+                None => {}
+            }
+            o.set("creator", Value::from(s.creator_id as i64));
             o.set("created", Value::from(s.created as i64));
             sharings.push(o);
         }
@@ -463,6 +491,8 @@ impl Database {
                     media: x.get("media").and_then(|v| v.as_arr()).map(|a| a.iter().filter_map(|v| v.as_u64()).collect()).unwrap_or_default(),
                     cover: x.get("cover").and_then(|v| v.as_u64()),
                     created: gi(x, "created"),
+                    query: x.get("query").cloned(),
+                    locked: x.get("locked").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
             }
         }
@@ -472,9 +502,13 @@ impl Database {
                     id: gu(x, "id"),
                     key: gs(x, "key"),
                     query: x.get("query").cloned().unwrap_or_else(Value::obj),
+                    directory_query: x.get("directoryQuery").cloned(),
                     password_hash: gopt(x, "passwordHash"),
                     valid_until: x.get("validUntil").and_then(|v| v.as_i64()),
                     prevent_download: x.get("preventDownload").and_then(|v| v.as_bool()).unwrap_or(false),
+                    default_search_view: x.get("defaultSearchView").cloned(),
+                    default_directory_view: gopt(x, "defaultDirectoryView"),
+                    creator_id: x.get("creator").and_then(|v| v.as_u64()).unwrap_or(0),
                     created: gi(x, "created"),
                 });
             }
@@ -554,7 +588,7 @@ impl Database {
             ]);
         }
 
-        let mut albums = Table::new("album", &["id", "name", "media", "cover", "created"]);
+        let mut albums = Table::new("album", &["id", "name", "media", "cover", "created", "query", "locked"]);
         for a in &self.albums {
             albums.push(vec![
                 Cell::Int(a.id as i64),
@@ -562,11 +596,14 @@ impl Database {
                 c_str(&json::stringify(&Value::Arr(a.media.iter().map(|v| Value::from(*v as i64)).collect()))),
                 c_i64_opt(a.cover.map(|v| v as i64)),
                 Cell::Int(a.created),
+                a.query.as_ref().map(|q| c_str(&json::stringify(q))).unwrap_or(Cell::Null),
+                Cell::Int(if a.locked { 1 } else { 0 }),
             ]);
         }
 
         let mut sharings = Table::new("sharing", &[
             "id", "sharingKey", "searchQuery", "password", "validUntil", "preventDownload", "created",
+            "directoryQuery", "defaultSearchView", "defaultDirectoryView", "creator",
         ]);
         for s in &self.sharings {
             sharings.push(vec![
@@ -577,6 +614,10 @@ impl Database {
                 c_i64_opt(s.valid_until),
                 Cell::Int(if s.prevent_download { 1 } else { 0 }),
                 Cell::Int(s.created),
+                s.directory_query.as_ref().map(|q| c_str(&json::stringify(q))).unwrap_or(Cell::Null),
+                s.default_search_view.as_ref().map(|q| c_str(&json::stringify(q))).unwrap_or(Cell::Null),
+                s.default_directory_view.as_ref().map(|v| c_str(v)).unwrap_or(Cell::Null),
+                Cell::Int(s.creator_id as i64),
             ]);
         }
 
@@ -687,6 +728,8 @@ impl Database {
                     media: parse_id_array(&s_cell(g(2))),
                     cover: c_opt_i64(g(3)).map(|v| v.max(0) as u64),
                     created: i_cell(g(4)),
+                    query: if let Cell::Text(s) = g(5) { json::parse(s).ok() } else { None },
+                    locked: i_cell(g(6)) != 0,
                 });
             }
         }
@@ -701,6 +744,10 @@ impl Database {
                     valid_until: c_opt_i64(g(4)),
                     prevent_download: i_cell(g(5)) != 0,
                     created: i_cell(g(6)),
+                    directory_query: if let Cell::Text(s) = g(7) { json::parse(s).ok() } else { None },
+                    default_search_view: if let Cell::Text(s) = g(8) { json::parse(s).ok() } else { None },
+                    default_directory_view: c_opt_str(g(9)),
+                    creator_id: i_cell(g(10)).max(0) as u64,
                 });
             }
         }
@@ -933,12 +980,14 @@ mod tests {
         let album_id = db.alloc_id();
         db.albums.push(AlbumEntry {
             id: album_id, name: "Trip".into(), media: vec![media_id],
-            cover: Some(media_id), created: 1234,
+            cover: Some(media_id), created: 1234, query: None, locked: false,
         });
         let sharing_id = db.alloc_id();
         db.sharings.push(SharingEntry {
             id: sharing_id, key: "abc".into(), query: Value::obj(),
-            password_hash: None, valid_until: Some(9999), prevent_download: true, created: 1234,
+            directory_query: None, password_hash: None, valid_until: Some(9999),
+            prevent_download: true, default_search_view: None,
+            default_directory_view: None, creator_id: 0, created: 1234,
         });
         let mf_id = db.alloc_id();
         db.metafiles.push(MetaFileEntry { id: mf_id, name: "info.md".into(), directory: "2024/06".into() });
